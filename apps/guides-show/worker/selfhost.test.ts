@@ -117,6 +117,28 @@ describe('selfhost worker', () => {
     const invalid = await selfhost.fetch(makeStreamingPost('{nope', { Authorization: `Bearer ${VALID_TOKEN}` }), env);
     expect(invalid.status).toBe(400);
     expect(invalid.headers.get('Access-Control-Allow-Origin')).toBe('*');
+
+    // Delegated upstream errors (e.g. invalid ttlSeconds) also carry Cache-Control: no-store and CORS.
+    const badTtl = await selfhost.fetch(
+      makeStreamingPost(JSON.stringify({ mode: 'encrypted', data: 'AbCdEf0123456789_-', ttlSeconds: -5 }), {
+        Authorization: `Bearer ${VALID_TOKEN}`,
+      }),
+      env,
+    );
+    expect(badTtl.status).toBe(400);
+    expect(badTtl.headers.get('Cache-Control')).toBe('no-store');
+    expect(badTtl.headers.get('Access-Control-Allow-Origin')).toBe('*');
+
+    // Explicit ttlSeconds: null is preserved (no expiry, not overwritten with 30d default).
+    const nullTtl = await selfhost.fetch(
+      makeStreamingPost(JSON.stringify({ mode: 'encrypted', data: 'AbCdEf0123456789_-', ttlSeconds: null }), {
+        Authorization: `Bearer ${VALID_TOKEN}`,
+      }),
+      env,
+    );
+    expect(nullTtl.status).toBe(201);
+    const nullTtlBody = (await nullTtl.json()) as { expiresAt?: string };
+    expect(nullTtlBody.expiresAt).toBeUndefined();
   });
 
   test('POST /api/g forwards single-use stream encrypted upload, injects 30d default TTL when omitted, and preserves explicit ttlSeconds', async () => {

@@ -200,22 +200,34 @@ export async function shareGuide(snapshot: GuideSnapshot, opts: ShareGuideOption
     "Content-Type": "application/json",
     ...(opts.uploadToken ? { Authorization: `Bearer ${opts.uploadToken}` } : {}),
   };
+  const rejectRedirects = opts.rejectRedirects === true || Boolean(opts.uploadToken);
   const res = await callService(
     doFetch,
     opts.serviceUrl,
     "/api/g",
     { method: "POST", headers, body: JSON.stringify(body) },
     "share",
-    opts.rejectRedirects === true,
+    rejectRedirects,
   );
   if (res.status !== 201 && res.status !== 200) throw await describeHttpError(res, "share");
-  let created: Record<string, unknown>;
+  let rawCreated: unknown;
   try {
-    created = (await res.json()) as Record<string, unknown>;
+    rawCreated = await res.json();
   } catch {
     throw new GuideShareError("Could not share the guide: the share service returned an unreadable response", res.status);
   }
-  if (typeof created.id !== "string" || typeof created.url !== "string" || typeof created.deleteToken !== "string") {
+  if (!rawCreated || typeof rawCreated !== "object" || Array.isArray(rawCreated)) {
+    throw new GuideShareError("Could not share the guide: the share service returned an invalid response object", res.status);
+  }
+  const created = rawCreated as Record<string, unknown>;
+  if (
+    typeof created.id !== "string" ||
+    created.id.trim().length === 0 ||
+    typeof created.url !== "string" ||
+    created.url.trim().length === 0 ||
+    typeof created.deleteToken !== "string" ||
+    created.deleteToken.trim().length === 0
+  ) {
     throw new GuideShareError("Could not share the guide: the share service returned an incomplete response", res.status);
   }
   if (opts.validateResponseOrigin) {
@@ -227,9 +239,15 @@ export async function shareGuide(snapshot: GuideSnapshot, opts: ShareGuideOption
     } catch {
       throw new GuideShareError("Could not share the guide: the share service returned an invalid URL", res.status);
     }
-    if (returnedUrl.origin !== expectedOrigin || !SHARED_GUIDE_PATH_PATTERN.test(returnedUrl.pathname)) {
+    if (
+      returnedUrl.origin !== expectedOrigin ||
+      !SHARED_GUIDE_PATH_PATTERN.test(returnedUrl.pathname) ||
+      returnedUrl.pathname !== `/g/${created.id}` ||
+      returnedUrl.search !== "" ||
+      returnedUrl.hash !== ""
+    ) {
       throw new GuideShareError(
-        `Could not share the guide: share URL ${created.url} does not match expected origin ${expectedOrigin} and /g/<id> path`,
+        `Could not share the guide: share URL ${created.url} does not match expected canonical ${expectedOrigin}/g/${created.id}`,
         res.status,
       );
     }
@@ -281,11 +299,17 @@ export async function unshareGuide(id: string, deleteToken: string, opts: Unshar
  */
 export async function unshareBeforeDelete(
   share: { id: string; url: string; deleteToken: string; serviceUrl: string } | undefined,
-  doFetch?: typeof fetch,
+  doFetchOrOpts?: typeof fetch | { fetch?: typeof fetch; rejectRedirects?: boolean },
 ): Promise<void> {
   if (!share) return;
+  const doFetch = typeof doFetchOrOpts === "function" ? doFetchOrOpts : doFetchOrOpts?.fetch;
+  const rejectRedirects = typeof doFetchOrOpts === "function" ? true : (doFetchOrOpts?.rejectRedirects ?? true);
   try {
-    await unshareGuide(share.id, share.deleteToken, { serviceUrl: share.serviceUrl, fetch: doFetch });
+    await unshareGuide(share.id, share.deleteToken, {
+      serviceUrl: share.serviceUrl,
+      rejectRedirects,
+      fetch: doFetch,
+    });
   } catch (e) {
     if (e instanceof GuideShareError && e.status === 404) return;
     const reason = e instanceof Error ? e.message : String(e);

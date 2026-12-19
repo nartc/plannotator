@@ -37,7 +37,7 @@ const ALLOWED_KEYS = new Set(["file", "side", "lineStart", "lineEnd", "text", "a
 const ALLOWED_STALE_KEYS = new Set(["round", "lines"]);
 
 function isPositiveInt(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value >= 1;
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
 }
 
 /**

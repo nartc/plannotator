@@ -20,14 +20,15 @@ button, a, [role="button"] { touch-action: manipulation; }
 .pgr-ctxn-line[data-stale] { background: color-mix(in oklch, var(--muted) 40%, var(--card)); }
 .pgr-ctxn-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 28px; padding: 0 10px; border: 0; border-radius: 8px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .pgr-ctxn-row:focus-visible { outline: 2px solid color-mix(in oklch, var(--primary) 60%, transparent); outline-offset: 1px; }
-.pgr-ctxn-h { flex: none; display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; line-height: 18px; color: var(--muted-foreground); }
-.pgr-ctxn-h b { flex: none; color: var(--foreground); font-weight: 600; }
-.pgr-ctxn-range { font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; color: var(--muted-foreground); }
+.pgr-ctxn-h { flex: 0 1 auto; display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 60%; overflow: hidden; font-size: 12px; line-height: 18px; color: var(--muted-foreground); }
+.pgr-ctxn-h b { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--foreground); font-weight: 600; }
+.pgr-ctxn-range { flex: none; font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; color: var(--muted-foreground); }
 .pgr-ctxn-first { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--muted-foreground); }
 .pgr-ctxn-chev { flex: none; color: var(--muted-foreground); transition: transform 0.15s ease-out; }
 .pgr-ctxn-line[data-open] .pgr-ctxn-chev { transform: rotate(180deg); }
 .pgr-ctxn-line[data-open] .pgr-ctxn-row { padding-block: 5px; }
-.pgr-ctxn-line[data-open] .pgr-ctxn-h { display: block; flex: 1 1 auto; overflow-wrap: anywhere; }
+.pgr-ctxn-line[data-open] .pgr-ctxn-h { display: block; flex: 1 1 auto; max-width: none; overflow: visible; overflow-wrap: anywhere; }
+.pgr-ctxn-line[data-open] .pgr-ctxn-h b { white-space: normal; overflow: visible; text-overflow: clip; }
 .pgr-ctxn-h .pgr-ctxn-by { display: inline; }
 .pgr-ctxn-open { padding: 0 12px 10px 30px; }
 .pgr-ctxn-by { display: block; font-size: 12px; line-height: 18px; color: var(--muted-foreground); overflow-wrap: anywhere; }

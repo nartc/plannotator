@@ -159,7 +159,7 @@ import { createGuideStoreSession, normalizeGuideTitle, SAVED_GUIDE_ID_PREFIX, up
 import { assertReviewGuide, reviewReaderUrl } from "@plannotator/shared/review-guide-open";
 import {
   isGuideShareStrictSelfHost,
-  loadConfigOrNull,
+  loadConfigForGuidePolicy,
   loadManagedSettingsWithStatus,
   resolveGuideShareTarget,
   resolveShareBaseUrl,
@@ -2433,7 +2433,8 @@ export async function startReviewServer(
             if (!snapshot) {
               return Response.json({ error: "This guide cannot be exported: its diff was not retained." }, { status: 404 });
             }
-            const viewerRes = resolveStrictGuideViewerAssets(GUIDE_VIEWER_MANIFEST, loadConfigOrNull(), process.env, {
+            const policyConfig = loadConfigForGuidePolicy();
+            const viewerRes = resolveStrictGuideViewerAssets(GUIDE_VIEWER_MANIFEST, policyConfig.ok ? policyConfig.config : null, process.env, {
               managedStatus: loadManagedSettingsWithStatus(),
             });
             if (!viewerRes.ok) {
@@ -2469,9 +2470,9 @@ export async function startReviewServer(
           if (guideShareMatch && guideShareMatch[2] === "share-info" && req.method === "GET") {
             const jobId = decodePathSegment(guideShareMatch[1]);
             if (jobId === null) return Response.json({ error: MALFORMED_PATH_ERROR }, { status: 400 });
-            const config = loadConfigOrNull();
+            const policyConfig = loadConfigForGuidePolicy();
             const managedStatus = loadManagedSettingsWithStatus();
-            const target = resolveGuideShareTarget(config, process.env, { requireSelfHost: false, managedStatus });
+            const target = resolveGuideShareTarget(policyConfig.ok ? policyConfig.config : null, process.env, { requireSelfHost: false, managedStatus });
             const existing = (await guideStore.locateEnvelope(jobId))?.envelope.share;
             if (!target.ok) {
               return Response.json({
@@ -2493,10 +2494,10 @@ export async function startReviewServer(
             }
             const jobId = decodePathSegment(guideShareMatch[1]);
             if (jobId === null) return Response.json({ error: MALFORMED_PATH_ERROR }, { status: 400 });
-            const config = loadConfigOrNull();
+            const policyConfig = loadConfigForGuidePolicy();
             const managedStatus = loadManagedSettingsWithStatus();
             if (req.method === "POST") {
-              const target = resolveGuideShareTarget(config, process.env, { requireSelfHost: false, managedStatus });
+              const target = resolveGuideShareTarget(policyConfig.ok ? policyConfig.config : null, process.env, { requireSelfHost: false, managedStatus });
               if (!target.ok) {
                 if (target.code === "disabled") return Response.json({ error: "sharing disabled" }, { status: 403 });
                 if (target.code === "config_error" || target.code === "managed_error") {
@@ -2571,10 +2572,16 @@ export async function startReviewServer(
             // URL may have changed since (or differ from the CLI shell that
             // created the link), and a 404 from the wrong host would forget a
             // link that is still live.
+            if (managedStatus.failed) {
+              return Response.json({ error: `Could not load managed settings (${managedStatus.reason ?? "invalid file"}). No request sent.` }, { status: 500 });
+            }
+            if (!policyConfig.ok) {
+              return Response.json({ error: `Could not read config.json (${policyConfig.reason}). No request sent.` }, { status: 500 });
+            }
             const located = await guideStore.locateEnvelope(jobId);
             const record = located?.envelope.share;
             if (!located || !record) return Response.json({ error: "No share link for this guide" }, { status: 404 });
-            const rejectRedirects = managedStatus.failed || config === null || isGuideShareStrictSelfHost(config, process.env, managedStatus);
+            const rejectRedirects = isGuideShareStrictSelfHost(policyConfig.config, process.env, managedStatus);
             try {
               await unshareGuide(record.id, record.deleteToken, { serviceUrl: record.serviceUrl, rejectRedirects });
             } catch (e) {

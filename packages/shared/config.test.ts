@@ -48,6 +48,8 @@ import {
   resolveHtmlStartsInInteract,
   loadConfig,
   loadConfigOrNull,
+  loadConfigForGuidePolicy,
+  isUpstreamGuidesShowHost,
   saveConfig,
   getServerConfig,
   resolveGuideShareUrl,
@@ -2412,9 +2414,19 @@ describe("strict self-host guide sharing & viewer resolution", () => {
     const ok = resolveGuideShareTarget({ guideShareTokens: { [host]: "tok-123" } }, {}, { requireSelfHost: false });
     expect(ok).toEqual({ ok: true, serviceUrl: host, origin: host, strict: true, uploadToken: "tok-123" });
 
-    // Upstream guides.show and malformed URLs are refused even with requireSelfHost.
+    // Upstream guides.show (including trailing DNS dot) and malformed URLs are refused even with requireSelfHost.
     __setManagedSettingsPathForTest(join(tempDir, "missing-managed.json"));
-    for (const badUrl of ["https://guides.show", "https://sub.guides.show", "http://evil.example", "not-a-url", `${host}/subpath`]) {
+    expect(isUpstreamGuidesShowHost("guides.show.")).toBe(true);
+    expect(isUpstreamGuidesShowHost("sub.guides.show.")).toBe(true);
+    for (const badUrl of [
+      "https://guides.show",
+      "https://guides.show.",
+      "https://sub.guides.show",
+      "https://sub.guides.show.",
+      "http://evil.example",
+      "not-a-url",
+      `${host}/subpath`,
+    ]) {
       const res = resolveGuideShareTarget(
         { guideShareUrl: badUrl, guideShareTokens: { [badUrl]: "tok" } },
         {},
@@ -2422,6 +2434,82 @@ describe("strict self-host guide sharing & viewer resolution", () => {
       );
       expect(res.ok).toBe(false);
     }
+
+    // Trailing-dot upstream host is also rejected for strict unrecorded unshare and export.
+    expect(
+      resolveGuideShareTarget(
+        { guideShareStrictSelfHost: true, guideShareUrl: "https://guides.show." },
+        {},
+        { requireSelfHost: false, requireUploadToken: false, operation: "unshare" },
+      ).ok,
+    ).toBe(false);
+    expect(
+      resolveStrictGuideViewerAssets(MANIFEST, { guideShareStrictSelfHost: true, guideShareUrl: "https://guides.show." }, {}).ok,
+    ).toBe(false);
+  });
+
+  test("loadConfigForGuidePolicy rejects blank/truncated files and mistyped strict policy fields, while absent file is empty", () => {
+    // Absent file is valid empty config.
+    const absent = loadConfigForGuidePolicy();
+    expect(absent.ok).toBe(true);
+
+    // Existing blank/whitespace file fails closed (distinguished from ENOENT).
+    writeFileSync(join(tempDir, "config.json"), "   \n");
+    expect(loadConfigForGuidePolicy().ok).toBe(false);
+
+    // Mistyped guideShareStrictSelfHost ("true" string) fails closed in both loader and resolver.
+    writeFileSync(join(tempDir, "config.json"), JSON.stringify({ guideShareStrictSelfHost: "true" }));
+    expect(loadConfigForGuidePolicy().ok).toBe(false);
+    expect(
+      resolveGuideShareTarget(
+        { guideShareStrictSelfHost: "true" as unknown as boolean },
+        {},
+        { requireSelfHost: false },
+      ).ok,
+    ).toBe(false);
+  });
+
+  test("non-strict non-loopback plaintext HTTP does not receive uploadToken, and disabled sharing still permits unshare", () => {
+    const plainHttp = resolveGuideShareTarget(
+      { guideShareUrl: "http://custom.example", guideShareTokens: { "http://custom.example": "secret-tok" } },
+      {},
+      { requireSelfHost: false },
+    );
+    expect(plainHttp.ok).toBe(true);
+    if (plainHttp.ok) expect(plainHttp.uploadToken).toBeUndefined();
+
+    // Sharing disabled blocks share, but permits unshare revocation.
+    const shareBlocked = resolveGuideShareTarget(
+      { share: "disabled", guideShareUrl: "https://guides.nartchome.workers.dev" },
+      {},
+      { requireSelfHost: false, operation: "share" },
+    );
+    expect(shareBlocked.ok).toBe(false);
+    const unshareOk = resolveGuideShareTarget(
+      { share: "disabled", guideShareUrl: "https://guides.nartchome.workers.dev" },
+      {},
+      { requireSelfHost: false, requireUploadToken: false, operation: "unshare" },
+    );
+    expect(unshareOk.ok).toBe(true);
+  });
+
+  test("managed settings checks buffer byteLength, rejects non-origin guideShareUrl, and retains guideShareStrictSelfHost on Windows", () => {
+    const p = join(tempDir, "win-managed.json");
+    writeFileSync(p, JSON.stringify({ guideShareStrictSelfHost: true, guideShareUrl: "https://guides.nartchome.workers.dev" }));
+    const winStatus = readManagedSettingsWithStatus([p], "win32");
+    expect(winStatus.failed).toBe(false);
+    expect(winStatus.settings.guideShareStrictSelfHost).toBe(true);
+    expect(winStatus.settings.guideShareUrl).toBeUndefined();
+
+    const dirtyUrlPath = join(tempDir, "dirty-managed.json");
+    writeFileSync(dirtyUrlPath, JSON.stringify({ guideShareUrl: "https://user:pass@guides.nartchome.workers.dev/path?x=1" }));
+    const dirtyStatus = readManagedSettingsWithStatus([dirtyUrlPath], "darwin");
+    expect(dirtyStatus.failed).toBe(true);
+
+    const racedPath = join(tempDir, "raced-managed.json");
+    writeFileSync(racedPath, "{}");
+    const racedStatus = readManagedSettingsWithStatus([racedPath], "darwin", () => Buffer.alloc(MANAGED_SETTINGS_MAX_BYTES + 1, 0x20));
+    expect(racedStatus.failed).toBe(true);
   });
 
   test("strict viewer asset resolution derives self-host /v1/ and rejects upstream or mismatched overrides", () => {

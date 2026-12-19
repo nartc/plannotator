@@ -57,7 +57,11 @@ const isLocalOrigin = originUrl.protocol === 'http:' && (originUrl.hostname === 
 if (originUrl.protocol !== 'https:' && !isLocalOrigin) {
   fail('GUIDES_SERVICE_ORIGIN must use https:// (or http://localhost / http://127.0.0.1 for local dev)');
 }
-const host = originUrl.hostname.toLowerCase();
+const rawHost = originUrl.hostname.toLowerCase();
+if (rawHost.endsWith('.')) {
+  fail('GUIDES_SERVICE_ORIGIN hostname must not end with a trailing dot');
+}
+const host = rawHost.replace(/\.+$/, '');
 if (host === 'guides.show' || host.endsWith('.guides.show')) {
   fail('GUIDES_SERVICE_ORIGIN must not target upstream guides.show');
 }
@@ -69,7 +73,17 @@ const stripJsoncComments = (text) =>
     .join('\n');
 
 const template = JSON.parse(stripJsoncComments(readFileSync(templatePath, 'utf8')));
-const useWorkersDev = host.endsWith('.workers.dev') || isLocalOrigin;
+const isWorkersDevHost = host.endsWith('.workers.dev');
+if (isWorkersDevHost) {
+  const firstLabel = host.split('.')[0];
+  if (firstLabel !== workerName) {
+    fail(`GUIDES_SERVICE_ORIGIN host ${JSON.stringify(host)} does not match GUIDES_WORKER_NAME=${JSON.stringify(workerName)}`);
+  }
+}
+const useWorkersDev = isWorkersDevHost || isLocalOrigin;
+if (!useWorkersDev && originUrl.port) {
+  fail(`custom-domain GUIDES_SERVICE_ORIGIN must not include a non-default port (${originUrl.port})`);
+}
 
 const renderedObj = {
   ...template,

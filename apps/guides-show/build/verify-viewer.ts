@@ -41,13 +41,29 @@ for (const rel of [manifest.js, manifest.css, ...Object.values(manifest.langs)])
 
 console.log(`checking ${files.length} files under ${base}`);
 const FETCH_TIMEOUT_MS = 15_000;
-const IMMUTABLE_CACHE_CONTROL = /public, max-age=31536000, immutable/i;
+const MIN_IMMUTABLE_MAX_AGE = 31_536_000;
+function hasImmutableCacheControl(header: string | null): boolean {
+  if (!header) return false;
+  const directives = new Map<string, string | true>();
+  for (const part of header.split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq < 0) directives.set(trimmed.toLowerCase(), true);
+    else directives.set(trimmed.slice(0, eq).trim().toLowerCase(), trimmed.slice(eq + 1).trim());
+  }
+  if (directives.has('no-store') || directives.has('no-cache') || directives.has('private')) return false;
+  if (!directives.has('public') || !directives.has('immutable')) return false;
+  const maxAgeRaw = directives.get('max-age');
+  if (typeof maxAgeRaw !== 'string' || !/^\d+$/.test(maxAgeRaw)) return false;
+  return Number(maxAgeRaw) >= MIN_IMMUTABLE_MAX_AGE;
+}
 const assetHeaderProblems = new Map<string, string[]>();
 const checkAssetHeaders = (url: string, res: Response) => {
   const issues: string[] = [];
   const cacheControl = res.headers.get('cache-control');
   const cors = res.headers.get('access-control-allow-origin');
-  if (!IMMUTABLE_CACHE_CONTROL.test(cacheControl ?? '')) issues.push(`cache-control is "${cacheControl}"`);
+  if (!hasImmutableCacheControl(cacheControl)) issues.push(`cache-control is "${cacheControl}"`);
   if (cors !== '*') issues.push(`access-control-allow-origin is "${cors}"`);
   if (issues.length > 0) assetHeaderProblems.set(url, issues);
   else assetHeaderProblems.delete(url);

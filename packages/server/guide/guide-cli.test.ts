@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { __setManagedSettingsPathForTest } from "@plannotator/shared/config";
-import { createGuideStoreSession, loadGuide, saveGuide, saveGuidePatch, type SavedGuideEnvelope } from "@plannotator/shared/guide-store";
+import { createGuideStoreSession, findSavedGuideById, loadGuide, saveGuide, saveGuidePatch, type SavedGuideEnvelope } from "@plannotator/shared/guide-store";
 import { decompress } from "@plannotator/shared/compress";
 import { decrypt } from "@plannotator/shared/crypto";
 import { GUIDE_VIEWER_MANIFEST } from "@plannotator/shared/guide-viewer-manifest";
@@ -770,12 +770,141 @@ describe("plannotator guide", () => {
       const badOverride = await runGuideCli(["export", "--id", "1000-exportable", "--out", "-", "--viewer-url", "https://guides.show/v1/"], {}, workDir);
       expect(badOverride.code).toBe(1);
 
-      // Strict unrecorded unshare rejects redirects and refuses missing host with zero requests.
+      // Strict unrecorded unshare refuses missing host with zero requests, and rejects redirects when host is set.
       writeFileSync(join(dataDir, "config.json"), JSON.stringify({ guideShareStrictSelfHost: true }));
       calls.length = 0;
       const noHost = await runGuideCli(["unshare", "UnrecordedId0123456789", "--token", "t"], {}, workDir, { fetch: selfFetch });
       expect(noHost.code).toBe(1);
       expect(calls.length).toBe(0);
+
+      writeFileSync(join(dataDir, "config.json"), JSON.stringify({ guideShareStrictSelfHost: true, guideShareUrl: SELF }));
+      let unshareRedirectMode: RequestRedirect | undefined;
+      const redirectCheckFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+        unshareRedirectMode = init?.redirect;
+        return new Response(null, { status: 204 });
+      }) as unknown as typeof fetch;
+      const unrec = await runGuideCli(["unshare", "UnrecordedId0123456789", "--token", "tok12345678"], {}, workDir, { fetch: redirectCheckFetch });
+      expect(unrec.code).toBe(0);
+      expect(unshareRedirectMode).toBe("error");
+
+      // Expired 404 on a saved guide's share clears the saved share record so re-sharing succeeds.
+      const goneFetch = (async () => new Response(null, { status: 404 })) as unknown as typeof fetch;
+      const savedBefore = findSavedGuideById("1000-exportable");
+      expect(savedBefore?.envelope.share).toBeDefined();
+      const cleared = await runGuideCli(["unshare", savedBefore!.envelope.share!.id], {}, workDir, { fetch: goneFetch });
+      expect(cleared.code).toBe(0);
+      expect(findSavedGuideById("1000-exportable")?.envelope.share).toBeUndefined();
+
+      // F35: --token --bogus, --token --, and duplicate --token are rejected with exit 2.
+      expect((await runGuideCli(["unshare", "UnrecordedId0123456789", "--token", "--bogus"], {}, workDir)).code).toBe(2);
+      expect((await runGuideCli(["unshare", "UnrecordedId0123456789", "--token", "--"], {}, workDir)).code).toBe(2);
+      expect((await runGuideCli(["unshare", "UnrecordedId0123456789", "--token", "a", "--token", "b"], {}, workDir)).code).toBe(2);
+
+      // M1: recorded unshare fails closed with zero HTTP calls when config.json is blank/malformed.
+      writeFileSync(join(dataDir, "config.json"), "   \n");
+      let calledOnBroken = false;
+      const brokenRes = await runGuideCli(["unshare", "UnrecordedId0123456789", "--token", "tok"], {}, workDir, {
+        fetch: (async () => { calledOnBroken = true; return new Response(null, { status: 204 }); }) as unknown as typeof fetch,
+      });
+      expect(brokenRes.code).toBe(1);
+      expect(calledOnBroken).toBe(false);
+    });
+
+    test("share --snapshot writes a receipt, supports tokenless unshare across config changes, survives receipt failure, and import preserves v6 threadNotes", async () => {
+      const SELF = "https://guides.nartchome.workers.dev";
+      const TOKEN = "snap-selfhost-tok";
+      writeFileSync(join(dataDir, "config.json"), JSON.stringify({ guideShareStrictSelfHost: true, guideShareUrl: SELF, guideShareTokens: { [SELF]: TOKEN } }));
+      const { reviewed: _r, ...base } = FIXTURE_V1_LOCAL.guide;
+      const v6Snap = buildGuideSnapshot({
+        guide: base,
+        reviewed: [false, false],
+        review: { rawPatch: FIXTURE_PATCH_TS_JSON, gitRef: "main..HEAD", source: FIXTURE_V1_LOCAL.source },
+        threadNotes: [{ file: "src/auth.ts", side: "new", lineStart: 2, lineEnd: 4, text: "Preserved on import.", agent: "Claude Code" }],
+        exportedAt: FIXTURE_V1_LOCAL.exportedAt,
+      });
+      const snapPath = join(workDir, "v6.json");
+      writeFileSync(snapPath, JSON.stringify(v6Snap), "utf-8");
+
+      // M7: guide import --snapshot preserves v6 threadNotes across import -> export.
+      const imported = await runGuideCli(["import", "--snapshot", snapPath], {}, workDir);
+      expect(imported.code).toBe(0);
+      const importedId = imported.stdout!.trim();
+      const exported = await runGuideCli(["export", "--id", importedId, "--out", "-"], {}, workDir);
+      expect(exported.code).toBe(0);
+      expect(exported.stdout).toContain("Preserved on import.");
+
+      // M5 + #6 + M2: --snapshot share writes receipt; changing config still unshares against original host without --token and with redirect: error.
+      const seenDeletes: Array<{ url: string; auth: string | null; redirect: RequestRedirect | undefined }> = [];
+      const shareFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (method === "HEAD") return new Response(null, { status: 200 });
+        if (method === "POST") {
+          return Response.json({ id: "SnapShr0123456789abcde", url: `${SELF}/g/SnapShr0123456789abcde`, deleteToken: "SnapDelTok0123456789ab" }, { status: 201 });
+        }
+        if (method === "DELETE") {
+          seenDeletes.push({ url, auth: new Headers(init?.headers).get("authorization"), redirect: init?.redirect });
+          return new Response(null, { status: 204 });
+        }
+        return new Response(null, { status: 404 });
+      }) as unknown as typeof fetch;
+
+      const shared = await runGuideCli(["share", "--snapshot", snapPath, "--json"], {}, workDir, { fetch: shareFetch });
+      expect(shared.code).toBe(0);
+      expect(findGuideShareReceipt("SnapShr0123456789abcde")).toMatchObject({ serviceUrl: SELF, strict: true });
+
+      // Change configured host; tokenless unshare still targets SELF with stored deleteToken and redirect: error.
+      writeFileSync(join(dataDir, "config.json"), JSON.stringify({ guideShareUrl: "https://other.example" }));
+      const tokenlessUnshare = await runGuideCli(["unshare", "SnapShr0123456789abcde"], {}, workDir, { fetch: shareFetch });
+      expect(tokenlessUnshare.code).toBe(0);
+      expect(seenDeletes).toEqual([
+        { url: `${SELF}/api/g/SnapShr0123456789abcde`, auth: "Bearer SnapDelTok0123456789ab", redirect: "error" },
+      ]);
+
+      // M3 + M4: corrupt receipt file is NOT overwritten on upload, and upload still returns URL & deleteToken with warning.
+      writeFileSync(join(dataDir, "config.json"), JSON.stringify({ guideShareStrictSelfHost: true, guideShareUrl: SELF, guideShareTokens: { [SELF]: TOKEN } }));
+      writeFileSync(getGuideShareReceiptsPath(), "{corrupted-receipts");
+      const withCorruptReceipt = await runGuideCli(["share", "--snapshot", snapPath, "--json"], {}, workDir, { fetch: shareFetch });
+      expect(withCorruptReceipt.code).toBe(0);
+      expect(JSON.parse(withCorruptReceipt.stdout!).deleteToken).toBe("SnapDelTok0123456789ab");
+      expect(withCorruptReceipt.stderr).toContain("could not save local share receipt");
+      expect(readFileSync(getGuideShareReceiptsPath(), "utf-8")).toBe("{corrupted-receipts");
+
+      // Unshare also refuses to act silently when receipt file is corrupt.
+      const unshareCorrupt = await runGuideCli(["unshare", "SnapShr0123456789abcde", "--token", "SnapDelTok0123456789ab"], {}, workDir, { fetch: shareFetch });
+      expect(unshareCorrupt.code).toBe(1);
+    });
+
+    test("share --inbox-message rejects duplicate snapshot keys (B2)", async () => {
+      const SELF = "https://guides.nartchome.workers.dev";
+      writeFileSync(join(dataDir, "config.json"), JSON.stringify({ guideShareUrl: SELF, guideShareTokens: { [SELF]: "tok" } }));
+      const rawGood = JSON.stringify(FIXTURE_V1_LOCAL);
+      const rawEvil = JSON.stringify({ ...FIXTURE_V1_LOCAL, guide: { ...FIXTURE_V1_LOCAL.guide, title: "SUBSTITUTED" } });
+      const goodSha = createHash("sha256").update(rawGood, "utf8").digest("hex");
+      const dupInboxFetch = async (path: string): Promise<Response> => {
+        if (path === "/api/inbox/messages/msg_dup/guide") {
+          return new Response(
+            `{"message_id":"msg_dup","thread_id":"th_dup","guide":{"sha256":${JSON.stringify(goodSha)}},"snapshot":${rawGood},"snapshot":${rawEvil}}`,
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (path === "/api/inbox/threads/th_dup") {
+          return Response.json({
+            thread: {
+              id: "th_dup",
+              messages: [{ id: "msg_dup", created_at: "2026-12-19T00:00:00Z", author: { kind: "agent" }, guide: { review: true, sha256: goodSha } }],
+            },
+          });
+        }
+        return new Response(null, { status: 404 });
+      };
+      let uploaded = false;
+      const res = await runGuideCli(["share", "--inbox-message", "msg_dup"], {}, workDir, {
+        inboxFetch: dupInboxFetch,
+        fetch: (async () => { uploaded = true; return new Response(null, { status: 200 }); }) as unknown as typeof fetch,
+      });
+      expect(res.code).toBe(1);
+      expect(uploaded).toBe(false);
     });
 
     test("share --inbox-message verifies SHA-256, strips customInstructions, attaches v6 threadNotes, writes 0600 receipt, and unshares via receipt", async () => {

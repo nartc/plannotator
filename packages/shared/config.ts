@@ -1632,6 +1632,70 @@ export function loadConfigOrNull(): PlannotatorConfig | null {
   return read.ok ? withMachineState(read.config as Record<string, unknown>, readState().state) : null;
 }
 
+/**
+ * Validate guide-sharing policy fields on an already-parsed config object so
+ * callers (including tests passing in-memory objects) fail closed on mistyped
+ * security knobs instead of silently falling back to legacy behavior.
+ */
+function validateGuidePolicyConfig(config: PlannotatorConfig): string | null {
+  const raw = config as Record<string, unknown>;
+  if (raw.guideShareStrictSelfHost !== undefined && typeof raw.guideShareStrictSelfHost !== "boolean") {
+    return "guideShareStrictSelfHost must be a boolean";
+  }
+  if (raw.guideShareUrl !== undefined && typeof raw.guideShareUrl !== "string") {
+    return "guideShareUrl must be a string";
+  }
+  if (raw.guideViewerUrl !== undefined && typeof raw.guideViewerUrl !== "string") {
+    return "guideViewerUrl must be a string";
+  }
+  if (raw.guideShareTokens !== undefined) {
+    if (typeof raw.guideShareTokens !== "object" || raw.guideShareTokens === null || Array.isArray(raw.guideShareTokens)) {
+      return "guideShareTokens must be an object";
+    }
+    for (const [k, v] of Object.entries(raw.guideShareTokens as Record<string, unknown>)) {
+      if (typeof v !== "string") {
+        return `guideShareTokens[${JSON.stringify(k)}] must be a string`;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Fail-closed config reader for Guided Review share/export/unshare policy.
+ * Unlike `loadConfigOrNull()` (which treats a blank file as `{}` for saves),
+ * this distinguishes a genuinely absent file (`ENOENT`) from an existing blank
+ * or truncated file, and validates guide-policy field types.
+ */
+export function loadConfigForGuidePolicy(): { ok: true; config: PlannotatorConfig } | { ok: false; reason: string } {
+  const configPath = getConfigPath();
+  let raw: string;
+  try {
+    raw = readFileSync(configPath, "utf-8").replace(/^\uFEFF/, "");
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return { ok: true, config: withMachineState({}, readState().state) };
+    return { ok: false, reason: `config.json could not be read (${code ?? String(e)})` };
+  }
+  if (raw.trim() === "") {
+    return { ok: false, reason: "config.json is empty" };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ok: false, reason: "config.json is not valid JSON" };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { ok: false, reason: "config.json is not a JSON object" };
+  }
+  const policyProblem = validateGuidePolicyConfig(parsed as PlannotatorConfig);
+  if (policyProblem) {
+    return { ok: false, reason: `config.json ${policyProblem}` };
+  }
+  return { ok: true, config: withMachineState(parsed as Record<string, unknown>, readState().state) };
+}
+
 function loadSettings(options: { quiet?: boolean }): Record<string, unknown> {
   try {
     const configPath = getConfigPath();
@@ -3484,13 +3548,35 @@ export function readManagedSettingsWithStatus(
         markFailed(`managed settings ${path} exceeds 64 KB`);
         continue;
       }
-      const parsed = parseManagedSettings(decodeManagedSettings(read(path)));
+      const bytes = read(path);
+      if (bytes.byteLength > MANAGED_SETTINGS_MAX_BYTES) {
+        process.stderr.write(`[plannotator] Warning: managed settings ${path} is larger than 64 KB; nothing in it is locked\n`);
+        markFailed(`managed settings ${path} exceeds 64 KB`);
+        continue;
+      }
+      const decoded = decodeManagedSettings(bytes);
+      const parsed = parseManagedSettings(decoded);
+      let rawGuideShareUrlInvalid = false;
+      try {
+        const rawObj = JSON.parse(decoded) as Record<string, unknown> | null;
+        if (rawObj && typeof rawObj === "object" && !Array.isArray(rawObj) && rawObj.guideShareUrl !== undefined) {
+          if (typeof rawObj.guideShareUrl !== "string" || !normalizeStrictOrigin(rawObj.guideShareUrl)) {
+            rawGuideShareUrlInvalid = true;
+          }
+        }
+      } catch {
+        // already recorded in parsed.problems
+      }
       if (
+        rawGuideShareUrlInvalid ||
         parsed.problems.includes("not valid JSON") ||
         parsed.problems.includes("not a JSON object") ||
         parsed.problems.some((p) => p.includes('"guideShareStrictSelfHost"') || p.includes('"guideShareUrl"'))
       ) {
-        markFailed(`managed settings ${path}: ${parsed.problems.join("; ")}`);
+        const reason = rawGuideShareUrlInvalid
+          ? '"guideShareUrl" must be a bare http(s) origin without credentials, path, query, or fragment'
+          : parsed.problems.join("; ");
+        markFailed(`managed settings ${path}: ${reason}`);
       }
       const settings = platform === "win32" ? onlyTurningOff(parsed.settings, parsed.problems) : parsed.settings;
       if (parsed.problems.length > 0) {
@@ -3692,11 +3778,12 @@ function isStrictGuideShareEnv(value: string | undefined): boolean {
 
 /** Whether a hostname belongs to the upstream public guides.show host. */
 export function isUpstreamGuidesShowHost(hostname: string): boolean {
-  const h = hostname.toLowerCase();
+  const h = hostname.toLowerCase().replace(/\.+$/, "");
   return h === "guides.show" || h.endsWith(".guides.show");
 }
 
 function isStrictSelfHostOriginUrl(url: URL): boolean {
+  if (url.hostname.endsWith(".")) return false;
   if (isUpstreamGuidesShowHost(url.hostname)) return false;
   if (url.protocol === "https:") return true;
   if (url.protocol === "http:") {
@@ -3706,7 +3793,7 @@ function isStrictSelfHostOriginUrl(url: URL): boolean {
   return false;
 }
 
-/** Parse a bare HTTP(S) origin with no path, query, fragment, or credentials. */
+/** Parse a bare HTTP(S) origin with no path, query, fragment, credentials, or trailing DNS dot. */
 function normalizeStrictOrigin(raw: string): string | null {
   let parsed: URL;
   try {
@@ -3715,6 +3802,7 @@ function normalizeStrictOrigin(raw: string): string | null {
     return null;
   }
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+  if (parsed.hostname.endsWith(".")) return null;
   if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
   if (parsed.pathname !== "" && parsed.pathname !== "/") return null;
   return parsed.origin;
@@ -3793,6 +3881,7 @@ export function resolveGuideShareTarget(
   opts: {
     requireSelfHost: boolean;
     requireUploadToken?: boolean;
+    operation?: "share" | "unshare";
     managedStatus?: ManagedSettingsStatus;
   } = { requireSelfHost: false },
 ): GuideShareTargetResult {
@@ -3811,29 +3900,43 @@ export function resolveGuideShareTarget(
       message: "Share failed: could not read config.json (malformed or unreadable). Nothing uploaded.",
     };
   }
-
-  const sharingEnabled =
-    managedStatus.settings.share !== undefined
-      ? managedStatus.settings.share !== "disabled"
-      : env.PLANNOTATOR_SHARE !== undefined
-        ? env.PLANNOTATOR_SHARE !== "disabled"
-        : config.share !== undefined
-          ? config.share !== "disabled"
-          : true;
-  if (!sharingEnabled) {
+  const policyProblem = validateGuidePolicyConfig(config);
+  if (policyProblem) {
     return {
       ok: false,
-      code: "disabled",
-      message:
-        'Sharing is disabled (by an organization\'s managed settings, PLANNOTATOR_SHARE=disabled, or share: "disabled" in <active Plannotator data directory>/config.json — see `plannotator data-dir`). Use `plannotator guide export` for a local file instead.',
+      code: "config_error",
+      message: `Share failed: invalid config.json (${policyProblem}). Nothing uploaded.`,
     };
+  }
+
+  const operation = opts.operation ?? "share";
+  if (operation === "share") {
+    const sharingEnabled =
+      managedStatus.settings.share !== undefined
+        ? managedStatus.settings.share !== "disabled"
+        : env.PLANNOTATOR_SHARE !== undefined
+          ? env.PLANNOTATOR_SHARE !== "disabled"
+          : config.share !== undefined
+            ? config.share !== "disabled"
+            : true;
+    if (!sharingEnabled) {
+      return {
+        ok: false,
+        code: "disabled",
+        message:
+          'Sharing is disabled (by an organization\'s managed settings, PLANNOTATOR_SHARE=disabled, or share: "disabled" in <active Plannotator data directory>/config.json — see `plannotator data-dir`). Use `plannotator guide export` for a local file instead.',
+      };
+    }
   }
 
   const strict = opts.requireSelfHost || isGuideShareStrictSelfHost(config, env, managedStatus);
   if (!strict) {
     const serviceUrl = resolveGuideShareUrl(config, env);
-    const origin = new URL(serviceUrl).origin;
-    const uploadToken = resolveGuideShareTokenForOrigin(origin, config, env);
+    const parsedService = new URL(serviceUrl);
+    const origin = parsedService.origin;
+    const uploadToken = isStrictSelfHostOriginUrl(parsedService)
+      ? resolveGuideShareTokenForOrigin(origin, config, env)
+      : undefined;
     return {
       ok: true,
       serviceUrl,
@@ -3902,6 +4005,13 @@ export function resolveStrictGuideViewerAssets(
     return {
       ok: false,
       message: "Export failed: could not read config.json (malformed or unreadable). Refusing fallback to guides.show.",
+    };
+  }
+  const policyProblem = validateGuidePolicyConfig(config);
+  if (policyProblem) {
+    return {
+      ok: false,
+      message: `Export failed: invalid config.json (${policyProblem}). Refusing fallback to guides.show.`,
     };
   }
 

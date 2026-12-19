@@ -45,7 +45,7 @@ import { getDisplayRepo, getMRLabel, getMRNumberLabel, getPRNumber, parsePRUrl, 
 import { parseRemoteUrl } from "@plannotator/shared/repo";
 import {
   isGuideShareStrictSelfHost,
-  loadConfigOrNull,
+  loadConfigForGuidePolicy,
   loadManagedSettingsWithStatus,
   resolveGuideShareTarget,
   resolveStrictGuideViewerAssets,
@@ -71,7 +71,7 @@ export const GUIDE_CLI_USAGE = [
   "  plannotator guide share --id <savedGuideId> | --guide <guide.json> --patch <diff.patch | -> | --snapshot <snapshot.json>",
   "                          [--public] [--ttl <7d | 24h | 30m | 3600>] [--json]",
   "  plannotator guide share --inbox-message <msg_id> [--machine <id>] [--thread <thread_id>] [--ttl <duration>] [--json]",
-  "  plannotator guide unshare <id> --token <deleteToken>",
+  "  plannotator guide unshare <id> [--token <deleteToken>]",
   "  plannotator guide import --guide <guide.json> --patch <diff.patch | -> | --snapshot <snapshot.json> [--pr <url>]",
   "",
   "Export a Guided Review as one portable HTML file (the viewer loads from guides.show, or your self-host",
@@ -402,7 +402,8 @@ export function runGuideExport(argv: string[], env: NodeJS.ProcessEnv = process.
   if (!source.ok) return source.result;
   const { snapshot } = source;
 
-  const viewerRes = resolveStrictGuideViewerAssets(GUIDE_VIEWER_MANIFEST, loadConfigOrNull(), env, {
+  const policyConfig = loadConfigForGuidePolicy();
+  const viewerRes = resolveStrictGuideViewerAssets(GUIDE_VIEWER_MANIFEST, policyConfig.ok ? policyConfig.config : null, env, {
     cliViewerUrl: viewerOpt.value,
     managedStatus: loadManagedSettingsWithStatus(),
   });
@@ -462,9 +463,9 @@ export async function runGuideShare(argv: string[], env: NodeJS.ProcessEnv = pro
     parsedSourceArgs = parsedSource.args;
   }
 
-  const config = loadConfigOrNull();
+  const policyConfig = loadConfigForGuidePolicy();
   const managedStatus = loadManagedSettingsWithStatus();
-  const target = resolveGuideShareTarget(config, env, {
+  const target = resolveGuideShareTarget(policyConfig.ok ? policyConfig.config : null, env, {
     requireSelfHost: isInboxShare,
     managedStatus,
   });
@@ -540,6 +541,7 @@ export async function runGuideShare(argv: string[], env: NodeJS.ProcessEnv = pro
     throw e;
   }
   const createdAt = io.now ?? new Date().toISOString();
+  let receiptWarning: string | null = null;
   if (saved) {
     updateGuideShare(saved.repoKey, saved.id, {
       id: shared.id,
@@ -548,15 +550,21 @@ export async function runGuideShare(argv: string[], env: NodeJS.ProcessEnv = pro
       deleteToken: shared.deleteToken,
       serviceUrl,
     });
-  } else if (isInboxShare) {
-    recordGuideShareReceipt({
-      id: shared.id,
-      url: shared.url,
-      serviceUrl,
-      deleteToken: shared.deleteToken,
-      messageId: inboxMsgOpt.value!,
-      createdAt,
-    });
+  } else {
+    try {
+      recordGuideShareReceipt({
+        id: shared.id,
+        url: shared.url,
+        serviceUrl,
+        deleteToken: shared.deleteToken,
+        ...(isInboxShare ? { messageId: inboxMsgOpt.value! } : {}),
+        strict: target.strict,
+        createdAt,
+      });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      receiptWarning = `Warning: guide was uploaded, but could not save local share receipt (${reason}). Keep the delete command below (host: ${serviceUrl}).`;
+    }
   }
 
   const kb = (shared.bytes / 1024).toFixed(0);
@@ -564,6 +572,7 @@ export async function runGuideShare(argv: string[], env: NodeJS.ProcessEnv = pro
   const expiry = shared.expiresAt ? `, expires ${shared.expiresAt}` : "";
   const stderr = [
     ...extraWarnings,
+    ...(receiptWarning ? [receiptWarning] : []),
     `Shared ${snapshot.guide.title} (${kb} KB, ${how}${expiry})`,
     `Delete with: plannotator guide unshare ${shared.id} --token ${shared.deleteToken}`,
     "",
@@ -581,7 +590,7 @@ const BASE64URL_SHARE_ID_PATTERN = /^[A-Za-z0-9_-]{22}$/;
  * Parse `unshare` arguments without rejecting valid 22-char base64url share IDs
  * or `--token` delete tokens that happen to begin with `--` (F35).
  */
-function parseUnshareArgs(argv: string[]): { ok: true; id: string; token: string } | { ok: false; error: string } {
+function parseUnshareArgs(argv: string[]): { ok: true; id: string; token?: string } | { ok: false; error: string } {
   let token: string | undefined;
   const positionals: Array<{ value: string; afterSeparator: boolean }> = [];
   let afterSeparator = false;
@@ -593,15 +602,22 @@ function parseUnshareArgs(argv: string[]): { ok: true; id: string; token: string
       continue;
     }
     if (!afterSeparator && arg === "--token") {
+      if (token !== undefined) return { ok: false, error: "duplicate --token option" };
       const next = argv[i + 1];
-      if (next === undefined || next.length === 0) return { ok: false, error: "--token requires a value" };
+      if (next === undefined || next.length === 0 || next === "--") {
+        return { ok: false, error: "--token requires a value" };
+      }
+      if (next.startsWith("--") && !BASE64URL_SHARE_ID_PATTERN.test(next)) {
+        return { ok: false, error: "--token requires a value" };
+      }
       token = next;
       i++;
       continue;
     }
     if (!afterSeparator && arg.startsWith("--token=")) {
+      if (token !== undefined) return { ok: false, error: "duplicate --token option" };
       const value = arg.slice("--token=".length);
-      if (value.length === 0) return { ok: false, error: "--token requires a value" };
+      if (value.length === 0 || value === "--") return { ok: false, error: "--token requires a value" };
       token = value;
       continue;
     }
@@ -614,41 +630,66 @@ function parseUnshareArgs(argv: string[]): { ok: true; id: string; token: string
     return { ok: false, error: "unshare needs the shared guide id." };
   }
   if (positionals.length > 1) return { ok: false, error: `Unknown argument: ${positionals[1]!.value}` };
-  if (!token) return { ok: false, error: "unshare needs --token <deleteToken>." };
-  return { ok: true, id: first.value, token };
+  return { ok: true, id: first.value, ...(token !== undefined ? { token } : {}) };
 }
 
 /**
- * `plannotator guide unshare <id> --token <t>`: remove the link on the host;
+ * `plannotator guide unshare <id> [--token <t>]`: remove the link on the host;
  * forget it on any saved envelope or local CLI receipt that recorded it. A link
- * recorded on disk is removed from the host it was created on; otherwise the
- * configured host is resolved fail-closed (never falling back to guides.show
- * when strict mode is active or config/managed settings fail to load).
+ * recorded on disk is removed from the host it was created on (and uses its
+ * recorded delete token when `--token` is omitted); otherwise the configured
+ * host is resolved fail-closed (never falling back to guides.show when strict
+ * mode is active or config/managed settings fail to load).
  */
 export async function runGuideUnshare(argv: string[], env: NodeJS.ProcessEnv = process.env, io: GuideCliIo = {}): Promise<GuideCliResult> {
   const parsed = parseUnshareArgs(argv);
   if (!parsed.ok) return { code: 2, stderr: `${parsed.error}\n\n${GUIDE_CLI_USAGE}\n` };
-  const { id, token } = parsed;
+  const { id } = parsed;
+
+  const policyConfig = loadConfigForGuidePolicy();
+  const managedStatus = loadManagedSettingsWithStatus();
+  if (managedStatus.failed) {
+    return {
+      code: 1,
+      stderr: `Unshare failed: could not load managed settings (${managedStatus.reason ?? "invalid file"}). No request sent.\n`,
+    };
+  }
+  if (!policyConfig.ok) {
+    return {
+      code: 1,
+      stderr: `Unshare failed: could not read config.json (${policyConfig.reason}). No request sent.\n`,
+    };
+  }
+  const config = policyConfig.config;
 
   const remembered = listAllSavedGuides().filter(({ envelope }) => envelope.share?.id === id);
-  const receipt = findGuideShareReceipt(id);
+  let receipt;
+  try {
+    receipt = findGuideShareReceipt(id);
+  } catch (err) {
+    return {
+      code: 1,
+      stderr: `Unshare failed: ${err instanceof Error ? err.message : String(err)} No request sent.\n`,
+    };
+  }
+  const token = parsed.token ?? remembered[0]?.envelope.share?.deleteToken ?? receipt?.deleteToken;
+  if (!token) {
+    return { code: 2, stderr: `unshare needs --token <deleteToken>.\n\n${GUIDE_CLI_USAGE}\n` };
+  }
   const recordedServiceUrl = remembered[0]?.envelope.share?.serviceUrl ?? receipt?.serviceUrl;
-
-  const config = loadConfigOrNull();
-  const managedStatus = loadManagedSettingsWithStatus();
 
   let serviceUrl: string;
   let rejectRedirects: boolean;
   if (recordedServiceUrl) {
     serviceUrl = recordedServiceUrl;
     rejectRedirects =
-      managedStatus.failed ||
-      config === null ||
+      Boolean(receipt) ||
       isGuideShareStrictSelfHost(config, env, managedStatus);
   } else {
     const target = resolveGuideShareTarget(config, env, {
       requireSelfHost: false,
       requireUploadToken: false,
+      operation: "unshare",
       managedStatus,
     });
     if (!target.ok) return { code: 1, stderr: `${target.message}\n` };
@@ -656,15 +697,36 @@ export async function runGuideUnshare(argv: string[], env: NodeJS.ProcessEnv = p
     rejectRedirects = target.strict;
   }
 
+  let expiredOnHost = false;
   try {
     await unshareGuide(id, token, { serviceUrl, rejectRedirects, fetch: io.fetch });
   } catch (e) {
-    if (e instanceof GuideShareError) return { code: 1, stderr: `${e.message}\n` };
-    throw e;
+    if (e instanceof GuideShareError && e.status === 404 && (remembered.length > 0 || receipt !== null)) {
+      expiredOnHost = true;
+    } else if (e instanceof GuideShareError) {
+      return { code: 1, stderr: `${e.message}\n` };
+    } else {
+      throw e;
+    }
   }
   for (const { repoKey, id: savedId } of remembered) updateGuideShare(repoKey, savedId, null);
-  removeGuideShareReceipt(id);
-  return { code: 0, stdout: "Removed\n" };
+  let receiptCleanupWarning: string | undefined;
+  if (receipt !== null) {
+    try {
+      removeGuideShareReceipt(id);
+    } catch (err) {
+      receiptCleanupWarning = `Warning: share removed on host, but could not update local receipts (${err instanceof Error ? err.message : String(err)}).`;
+    }
+  }
+  const stderrLines = [
+    ...(expiredOnHost ? ["Already removed or expired on the host; cleared local share record."] : []),
+    ...(receiptCleanupWarning ? [receiptCleanupWarning] : []),
+  ];
+  return {
+    code: 0,
+    stdout: "Removed\n",
+    ...(stderrLines.length > 0 ? { stderr: `${stderrLines.join("\n")}\n` } : {}),
+  };
 }
 
 /**
