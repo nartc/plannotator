@@ -146,15 +146,16 @@ try {
   writeFileSync(snapPath, JSON.stringify(snap), 'utf-8');
 
   // 3. Guard every outbound request to stay strictly on `origin`.
-  const seenUrls: string[] = [];
+  const seenUrls: Array<{ method: string; url: string; status: number }> = [];
   const guardedFetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     const parsed = new URL(urlStr);
     if (parsed.origin !== originUrl.origin) {
       throw new Error(`Unexpected outbound request outside ${originUrl.origin}: ${urlStr}`);
     }
-    seenUrls.push(`${init?.method ?? 'GET'} ${urlStr}`);
-    return fetch(input, init);
+    const res = await fetch(input, init);
+    seenUrls.push({ method: init?.method ?? 'GET', url: urlStr, status: res.status });
+    return res;
   }) as typeof fetch;
 
   process.env.PLANNOTATOR_DATA_DIR = dataDir;
@@ -184,6 +185,11 @@ try {
   const removed = await runGuideCli(['unshare', created.id, '--token', created.deleteToken], env, smokeDir, { fetch: guardedFetch });
   if (removed.code !== 0) {
     console.error(`strict CLI unshare failed (exit ${removed.code}): ${removed.stderr}`);
+    process.exit(1);
+  }
+  const deleteCall = seenUrls.find((c) => c.method === 'DELETE' && c.url === `${origin}/api/g/${created.id}`);
+  if (!deleteCall || deleteCall.status !== 204) {
+    console.error(`expected HTTP 204 DELETE /api/g/${created.id}, saw ${JSON.stringify(deleteCall)}`);
     process.exit(1);
   }
   const afterDel = await guardedFetch(`${origin}/api/g/${created.id}`, { redirect: 'manual' });

@@ -2592,7 +2592,9 @@ export async function startReviewServer(
                 throw e;
               }
             }
-            updateGuideShare(located.repoKey, located.id, null);
+            if (!updateGuideShare(located.repoKey, located.id, null)) {
+              return Response.json({ error: "Share removed on host, but could not clear local saved guide share record." }, { status: 500 });
+            }
             return new Response(null, { status: 204 });
           }
 
@@ -2607,7 +2609,24 @@ export async function startReviewServer(
           if (savedGuideDeleteMatch && req.method === "DELETE") {
             const savedId = decodePathSegment(savedGuideDeleteMatch[1]);
             if (savedId === null) return Response.json({ error: MALFORMED_PATH_ERROR }, { status: 400 });
-            await unshareBeforeDelete((await guideStore.locateEnvelope(`${SAVED_GUIDE_ID_PREFIX}${savedId}`))?.envelope.share);
+            const shareRecord = (await guideStore.locateEnvelope(`${SAVED_GUIDE_ID_PREFIX}${savedId}`))?.envelope.share;
+            if (shareRecord) {
+              const policyConfig = loadConfigForGuidePolicy();
+              const managedStatus = loadManagedSettingsWithStatus();
+              if (managedStatus.failed) {
+                return Response.json(
+                  { error: `Could not load managed settings (${managedStatus.reason ?? "invalid file"}). Guide kept so its share link can still be removed.` },
+                  { status: 500 },
+                );
+              }
+              if (!policyConfig.ok) {
+                return Response.json(
+                  { error: `Could not read config.json (${policyConfig.reason}). Guide kept so its share link can still be removed.` },
+                  { status: 500 },
+                );
+              }
+              await unshareBeforeDelete(shareRecord);
+            }
             const ok = await guideStore.deleteSaved(savedId);
             if (!ok) return Response.json({ error: "Guide not found" }, { status: 404 });
             return Response.json({ ok: true });

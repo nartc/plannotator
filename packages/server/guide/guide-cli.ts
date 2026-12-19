@@ -709,7 +709,10 @@ export async function runGuideUnshare(argv: string[], env: NodeJS.ProcessEnv = p
       throw e;
     }
   }
-  for (const { repoKey, id: savedId } of remembered) updateGuideShare(repoKey, savedId, null);
+  const failedClears: string[] = [];
+  for (const { repoKey, id: savedId } of remembered) {
+    if (!updateGuideShare(repoKey, savedId, null)) failedClears.push(savedId);
+  }
   let receiptCleanupWarning: string | undefined;
   if (receipt !== null) {
     try {
@@ -717,6 +720,13 @@ export async function runGuideUnshare(argv: string[], env: NodeJS.ProcessEnv = p
     } catch (err) {
       receiptCleanupWarning = `Warning: share removed on host, but could not update local receipts (${err instanceof Error ? err.message : String(err)}).`;
     }
+  }
+  if (failedClears.length > 0) {
+    const lines = [
+      `Share was removed or already gone on the host, but could not clear local saved guide share record for: ${failedClears.join(", ")}.`,
+      ...(receiptCleanupWarning ? [receiptCleanupWarning] : []),
+    ];
+    return { code: 1, stderr: `${lines.join("\n")}\n` };
   }
   const stderrLines = [
     ...(expiredOnHost ? ["Already removed or expired on the host; cleared local share record."] : []),

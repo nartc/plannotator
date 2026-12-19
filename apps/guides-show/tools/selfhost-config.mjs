@@ -81,8 +81,8 @@ if (isWorkersDevHost) {
   }
 }
 const useWorkersDev = isWorkersDevHost || isLocalOrigin;
-if (!useWorkersDev && originUrl.port) {
-  fail(`custom-domain GUIDES_SERVICE_ORIGIN must not include a non-default port (${originUrl.port})`);
+if (!isLocalOrigin && originUrl.port) {
+  fail(`production GUIDES_SERVICE_ORIGIN must not include a non-default port (${originUrl.port})`);
 }
 
 const renderedObj = {

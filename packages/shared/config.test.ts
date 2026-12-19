@@ -2501,10 +2501,32 @@ describe("strict self-host guide sharing & viewer resolution", () => {
     expect(winStatus.settings.guideShareStrictSelfHost).toBe(true);
     expect(winStatus.settings.guideShareUrl).toBeUndefined();
 
+    // Legacy managed subpath works outside strict mode, but fails closed in strict mode.
+    const subpathPath = join(tempDir, "subpath-managed.json");
+    writeFileSync(subpathPath, JSON.stringify({ guideShareUrl: "https://host.example/team" }));
+    const subpathStatus = readManagedSettingsWithStatus([subpathPath], "darwin");
+    expect(subpathStatus.failed).toBe(false);
+    expect(subpathStatus.settings.guideShareUrl).toBe("https://host.example/team");
+    const legacySubpath = resolveGuideShareTarget({}, {}, { requireSelfHost: false, managedStatus: subpathStatus });
+    expect(legacySubpath).toEqual({
+      ok: true,
+      serviceUrl: "https://host.example/team",
+      origin: "https://host.example",
+      strict: false,
+    });
+    const strictSubpath = resolveGuideShareTarget(
+      { guideShareStrictSelfHost: true },
+      {},
+      { requireSelfHost: false, managedStatus: subpathStatus },
+    );
+    expect(strictSubpath.ok).toBe(false);
+
+    // Managed URL with credentials/query/path fails closed in strict mode (rawGuideShareUrl preserved).
     const dirtyUrlPath = join(tempDir, "dirty-managed.json");
-    writeFileSync(dirtyUrlPath, JSON.stringify({ guideShareUrl: "https://user:pass@guides.nartchome.workers.dev/path?x=1" }));
+    writeFileSync(dirtyUrlPath, JSON.stringify({ guideShareStrictSelfHost: true, guideShareUrl: "https://user:pass@guides.nartchome.workers.dev/path?x=1" }));
     const dirtyStatus = readManagedSettingsWithStatus([dirtyUrlPath], "darwin");
-    expect(dirtyStatus.failed).toBe(true);
+    expect(resolveGuideShareTarget({}, {}, { requireSelfHost: false, managedStatus: dirtyStatus }).ok).toBe(false);
+    expect(resolveStrictGuideViewerAssets(MANIFEST, {}, { }, { managedStatus: dirtyStatus }).ok).toBe(false);
 
     const racedPath = join(tempDir, "raced-managed.json");
     writeFileSync(racedPath, "{}");

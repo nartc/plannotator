@@ -200,6 +200,23 @@ export async function shareGuide(snapshot: GuideSnapshot, opts: ShareGuideOption
     "Content-Type": "application/json",
     ...(opts.uploadToken ? { Authorization: `Bearer ${opts.uploadToken}` } : {}),
   };
+  if (opts.uploadToken) {
+    let targetUrl: URL;
+    try {
+      targetUrl = new URL(opts.serviceUrl);
+    } catch {
+      throw new GuideShareError("Could not share the guide: invalid share service URL");
+    }
+    const host = targetUrl.hostname.toLowerCase().replace(/\.+$/, "");
+    const isUpstream = host === "guides.show" || host.endsWith(".guides.show");
+    const isLoopbackHttp =
+      targetUrl.protocol === "http:" && (host === "localhost" || host === "127.0.0.1" || host === "[::1]");
+    if (isUpstream || (targetUrl.protocol !== "https:" && !isLoopbackHttp)) {
+      throw new GuideShareError(
+        "Could not share the guide: upload tokens require an https:// (or loopback http://) non-upstream host",
+      );
+    }
+  }
   const rejectRedirects = opts.rejectRedirects === true || Boolean(opts.uploadToken);
   const res = await callService(
     doFetch,
@@ -209,7 +226,9 @@ export async function shareGuide(snapshot: GuideSnapshot, opts: ShareGuideOption
     "share",
     rejectRedirects,
   );
-  if (res.status !== 201 && res.status !== 200) throw await describeHttpError(res, "share");
+  if (opts.validateResponseOrigin ? res.status !== 201 : res.status !== 201 && res.status !== 200) {
+    throw await describeHttpError(res, "share");
+  }
   let rawCreated: unknown;
   try {
     rawCreated = await res.json();
@@ -232,24 +251,21 @@ export async function shareGuide(snapshot: GuideSnapshot, opts: ShareGuideOption
   }
   if (opts.validateResponseOrigin) {
     let expectedOrigin: string;
-    let returnedUrl: URL;
     try {
       expectedOrigin = new URL(opts.serviceUrl).origin;
-      returnedUrl = new URL(created.url);
     } catch {
-      throw new GuideShareError("Could not share the guide: the share service returned an invalid URL", res.status);
+      throw new GuideShareError("Could not share the guide: invalid share service URL", res.status);
     }
-    if (
-      returnedUrl.origin !== expectedOrigin ||
-      !SHARED_GUIDE_PATH_PATTERN.test(returnedUrl.pathname) ||
-      returnedUrl.pathname !== `/g/${created.id}` ||
-      returnedUrl.search !== "" ||
-      returnedUrl.hash !== ""
-    ) {
+    const expectedUrl = `${expectedOrigin}/g/${created.id}`;
+    if (!SHARED_GUIDE_PATH_PATTERN.test(`/g/${created.id}`) || created.url !== expectedUrl) {
       throw new GuideShareError(
-        `Could not share the guide: share URL ${created.url} does not match expected canonical ${expectedOrigin}/g/${created.id}`,
+        `Could not share the guide: share URL ${created.url} does not match expected canonical ${expectedUrl}`,
         res.status,
       );
+    }
+    // Bearer token must be printable ASCII with no whitespace or control chars (newlines break HTTP headers).
+    if (!/^[\x21-\x7e]+$/.test(created.deleteToken)) {
+      throw new GuideShareError("Could not share the guide: the share service returned an unusable delete token", res.status);
     }
   }
   const url = key ? `${created.url}#${GUIDE_SHARE_KEY_PARAM}=${key}` : created.url;

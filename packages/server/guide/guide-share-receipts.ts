@@ -5,9 +5,16 @@
  * `plannotator guide unshare` to target the exact originating `serviceUrl`
  * (and recover the delete token) without relying on current config.
  *
- * Uses a cross-process lockfile (`guide-shares.json.lock`) around read-modify-write,
- * refuses to silently overwrite corrupted/unreadable receipt files, and writes
- * atomically via an exclusive `0600` temp file + fsync + rename.
+ * Durability guarantees:
+ * - Cross-process advisory lockfile (`guide-shares.json.lock`) carrying a unique
+ *   per-acquisition owner token; verified before replacing the store AND before
+ *   unlinking the lock so a delayed writer can never clobber another writer's
+ *   updates or remove another writer's lock. Every retry path honors the deadline.
+ * - Strict JSON + schema version (`version === 1`) validation: `ENOENT` returns
+ *   `[]`, while any unreadable, corrupt, or unsupported-version file throws so
+ *   existing deletion credentials are never silently overwritten.
+ * - Atomic temp-file write (`wx`, `0600`) with full-buffer write loop (`writeSync`
+ *   short-write safe), `fsyncSync`, close, and rename, with cleanup on failure.
  */
 
 import {
@@ -69,24 +76,51 @@ function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-function withReceiptsLock<T>(path: string, fn: () => T): T {
+function writeAllSync(fd: number, data: Buffer): void {
+  let offset = 0;
+  while (offset < data.byteLength) {
+    const written = writeSync(fd, data, offset, data.byteLength - offset);
+    if (written <= 0) {
+      throw new Error(`Short write: wrote ${offset} of ${data.byteLength} bytes`);
+    }
+    offset += written;
+  }
+}
+
+function readLockToken(lockPath: string): string | null {
+  try {
+    return readFileSync(lockPath, "utf-8").trim();
+  } catch {
+    return null;
+  }
+}
+
+function withReceiptsLock<T>(path: string, fn: (assertLockHeld: () => void) => T): T {
   mkdirSync(dirname(path), { recursive: true });
   const lockPath = `${path}.lock`;
+  const ownerToken = `${process.pid}:${randomBytes(8).toString("hex")}`;
+  const ownerBuf = Buffer.from(`${ownerToken}\n`, "utf-8");
   const deadline = Date.now() + LOCK_TIMEOUT_MS;
   let acquired = false;
+
   while (!acquired) {
     try {
       const fd = openSync(lockPath, "wx", 0o600);
       try {
-        writeSync(fd, `${process.pid}\n`);
+        writeAllSync(fd, ownerBuf);
+        fsyncSync(fd);
       } finally {
         closeSync(fd);
       }
       acquired = true;
+      break;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code !== "EEXIST") {
         throw new Error(`Could not lock ${path}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for lock on ${path}`);
       }
       try {
         const st = statSync(lockPath);
@@ -94,12 +128,11 @@ function withReceiptsLock<T>(path: string, fn: () => T): T {
           try {
             unlinkSync(lockPath);
           } catch {
-            // another contender removed it
+            // another contender removed or holds it
           }
-          continue;
         }
       } catch {
-        continue;
+        // stat failed (lock removed concurrently or permission error); fall through to bounded sleep
       }
       if (Date.now() >= deadline) {
         throw new Error(`Timed out waiting for lock on ${path}`);
@@ -107,20 +140,30 @@ function withReceiptsLock<T>(path: string, fn: () => T): T {
       sleepSync(15);
     }
   }
+
+  const assertLockHeld = () => {
+    if (readLockToken(lockPath) !== ownerToken) {
+      throw new Error(`Lost lock ownership for ${path} before committing update`);
+    }
+  };
+
   try {
-    return fn();
+    return fn(assertLockHeld);
   } finally {
-    try {
-      unlinkSync(lockPath);
-    } catch {
-      // ignore
+    if (readLockToken(lockPath) === ownerToken) {
+      try {
+        unlinkSync(lockPath);
+      } catch {
+        // ignore
+      }
     }
   }
 }
 
 /**
- * Read receipts strictly: `ENOENT` returns `[]`; any read error or malformed
- * file throws so callers never silently overwrite existing delete tokens.
+ * Read receipts strictly: `ENOENT` returns `[]`; any read error, malformed
+ * JSON, or unsupported schema version throws so callers never silently
+ * overwrite existing delete tokens or lose future-format fields.
  */
 export function readGuideShareReceiptsStrict(): GuideShareReceipt[] {
   const path = getGuideShareReceiptsPath();
@@ -141,6 +184,9 @@ export function readGuideShareReceiptsStrict(): GuideShareReceipt[] {
     throw new Error(`Receipt file ${path} must be a JSON object.`);
   }
   const obj = parsed as Partial<ReceiptFile>;
+  if (obj.version !== 1) {
+    throw new Error(`Receipt file ${path} has unsupported version ${JSON.stringify(obj.version)}.`);
+  }
   if (!Array.isArray(obj.shares) || !obj.shares.every(isValidReceipt)) {
     throw new Error(`Receipt file ${path} contains invalid share receipt entries.`);
   }
@@ -151,18 +197,23 @@ export function readGuideShareReceipts(): GuideShareReceipt[] {
   return readGuideShareReceiptsStrict();
 }
 
-function writeGuideShareReceiptsAtomic(path: string, shares: readonly GuideShareReceipt[]): void {
+function writeGuideShareReceiptsAtomic(
+  path: string,
+  shares: readonly GuideShareReceipt[],
+  assertLockHeld: () => void,
+): void {
   mkdirSync(dirname(path), { recursive: true });
   const payload: ReceiptFile = { version: 1, shares: [...shares] };
-  const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+  const buf = Buffer.from(`${JSON.stringify(payload, null, 2)}\n`, "utf-8");
   const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   let fd: number | null = null;
   try {
     fd = openSync(tmp, "wx", 0o600);
-    writeSync(fd, serialized, undefined, "utf-8");
+    writeAllSync(fd, buf);
     fsyncSync(fd);
     closeSync(fd);
     fd = null;
+    assertLockHeld();
     renameSync(tmp, path);
   } catch (err) {
     if (fd !== null) {
@@ -187,20 +238,20 @@ export function findGuideShareReceipt(id: string): GuideShareReceipt | null {
 
 export function recordGuideShareReceipt(receipt: GuideShareReceipt): void {
   const path = getGuideShareReceiptsPath();
-  withReceiptsLock(path, () => {
+  withReceiptsLock(path, (assertLockHeld) => {
     const existing = readGuideShareReceiptsStrict().filter((r) => r.id !== receipt.id);
     existing.push(receipt);
-    writeGuideShareReceiptsAtomic(path, existing);
+    writeGuideShareReceiptsAtomic(path, existing, assertLockHeld);
   });
 }
 
 export function removeGuideShareReceipt(id: string): boolean {
   const path = getGuideShareReceiptsPath();
-  return withReceiptsLock(path, () => {
+  return withReceiptsLock(path, (assertLockHeld) => {
     const existing = readGuideShareReceiptsStrict();
     const next = existing.filter((r) => r.id !== id);
     if (next.length === existing.length) return false;
-    writeGuideShareReceiptsAtomic(path, next);
+    writeGuideShareReceiptsAtomic(path, next, assertLockHeld);
     return true;
   });
 }

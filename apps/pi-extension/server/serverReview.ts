@@ -2552,7 +2552,10 @@ export async function startReviewServer(options: {
 					return;
 				}
 			}
-			updateGuideShare(located.repoKey, located.id, null);
+			if (!updateGuideShare(located.repoKey, located.id, null)) {
+				json(res, { error: "Share removed on host, but could not clear local saved guide share record." }, 500);
+				return;
+			}
 			res.writeHead(204);
 			res.end();
 			return;
@@ -2573,7 +2576,28 @@ export async function startReviewServer(options: {
 				json(res, { error: MALFORMED_PATH_ERROR }, 400);
 				return;
 			}
-			await unshareBeforeDelete((await guideStore.locateEnvelope(`${SAVED_GUIDE_ID_PREFIX}${savedId}`))?.envelope.share);
+			const shareRecord = (await guideStore.locateEnvelope(`${SAVED_GUIDE_ID_PREFIX}${savedId}`))?.envelope.share;
+			if (shareRecord) {
+				const policyConfig = loadConfigForGuidePolicy();
+				const managedStatus = loadManagedSettingsWithStatus();
+				if (managedStatus.failed) {
+					json(
+						res,
+						{ error: `Could not load managed settings (${managedStatus.reason ?? "invalid file"}). Guide kept so its share link can still be removed.` },
+						500,
+					);
+					return;
+				}
+				if (!policyConfig.ok) {
+					json(
+						res,
+						{ error: `Could not read config.json (${policyConfig.reason}). Guide kept so its share link can still be removed.` },
+						500,
+					);
+					return;
+				}
+				await unshareBeforeDelete(shareRecord);
+			}
 			const ok = await guideStore.deleteSaved(savedId);
 			if (!ok) {
 				json(res, { error: "Guide not found" }, 404);
