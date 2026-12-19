@@ -521,6 +521,7 @@ describe("format version 6: threadNotes", () => {
       { ...threadNote, message: "msg_123" },
       { ...threadNote, side: "both" },
       { ...threadNote, lineStart: 5, lineEnd: 2 },
+      { ...threadNote, lineStart: 1e90, lineEnd: 1e90 },
       { ...threadNote, text: "   " },
       { ...threadNote, agent: "" },
       { ...threadNote, stale: { round: 0, lines: [1, 2] } },
@@ -531,5 +532,13 @@ describe("format version 6: threadNotes", () => {
       expect(parsed.ok).toBe(false);
       if (!parsed.ok) expect(parsed.error.path).toBe("$.threadNotes");
     }
+
+    // Version 6 requires non-empty threadNotes.
+    const emptyV6 = baseDoc();
+    emptyV6.threadNotes = [];
+    expect(parseGuideSnapshot(emptyV6).ok).toBe(false);
+    const missingV6 = baseDoc();
+    delete missingV6.threadNotes;
+    expect(parseGuideSnapshot(missingV6).ok).toBe(false);
   });
 });

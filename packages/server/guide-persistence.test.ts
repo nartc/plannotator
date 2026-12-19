@@ -579,6 +579,22 @@ for (const serverCase of serverCases) {
 
         const exportHtml = await (await fetch(`${server.url}/api/guide/saved:1000-strict/export`)).text();
         expect(exportHtml).toContain(`${selfOrigin}/v1/`);
+
+        // M1: DELETE /share fails closed with 500 and zero outbound requests when managed settings or config.json fail.
+        writeFileSync(managedPath, "{broken-managed");
+        __setManagedSettingsPathForTest(managedPath);
+        const delBrokenManaged = await fetch(`${server.url}/api/guide/saved:1000-strict/share`, { method: "DELETE" });
+        expect(delBrokenManaged.status).toBe(500);
+        // Share record is still retained on disk so revocation can be retried once fixed.
+        writeFileSync(managedPath, JSON.stringify({ guideShareStrictSelfHost: true, guideShareUrl: selfOrigin }));
+        __setManagedSettingsPathForTest(managedPath);
+        const infoStillThere = await (await fetch(`${server.url}/api/guide/saved:1000-strict/share-info`)).json() as { existing?: { url: string } };
+        expect(infoStillThere.existing?.url).toBeDefined();
+
+        // Blank config.json also fails closed on DELETE with 500.
+        writeFileSync(join(dataDir, "config.json"), "   \n");
+        const delBlankConfig = await fetch(`${server.url}/api/guide/saved:1000-strict/share`, { method: "DELETE" });
+        expect(delBlankConfig.status).toBe(500);
       } finally {
         if (prevManaged !== null) __setManagedSettingsPathForTest(prevManaged);
         server.stop();

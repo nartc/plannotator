@@ -102,7 +102,12 @@ export default {
         return errorJson(413, { error: 'too large', maxBytes: MAX_SHARED_GUIDE_BYTES });
       }
 
-      const rawBody = await req.text();
+      let rawBody: string;
+      try {
+        rawBody = await req.text();
+      } catch {
+        return errorJson(400, { error: 'could not read request body' });
+      }
       let parsed: unknown;
       try {
         parsed = JSON.parse(rawBody);
@@ -130,7 +135,20 @@ export default {
         headers,
         body: forwardBody,
       });
-      return worker.fetch(forwardReq, env);
+      const response = await worker.fetch(forwardReq, env);
+      if (response.status >= 400) {
+        const normalizedHeaders = new Headers(response.headers);
+        normalizedHeaders.set('Cache-Control', 'no-store');
+        for (const [k, v] of Object.entries(GUIDE_SHARE_CORS_HEADERS)) {
+          if (!normalizedHeaders.has(k)) normalizedHeaders.set(k, v);
+        }
+        return new Response(response.body, {
+          status: response.status,
+          statusText: response.statusText,
+          headers: normalizedHeaders,
+        });
+      }
+      return response;
     }
 
     return worker.fetch(req, env);

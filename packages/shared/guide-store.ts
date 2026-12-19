@@ -33,6 +33,7 @@ import {
   type GuideSnapshot,
   type GuideSnapshotSource,
 } from "@plannotator/core/guide-format";
+import { readSharedThreadNotes, type SharedThreadNote } from "@plannotator/core/guide-thread-notes";
 
 export type { SavedGuideListEntry };
 
@@ -75,6 +76,8 @@ export interface SavedGuideEnvelope {
    * link was removed.
    */
   share?: SavedGuideShare;
+  /** Optional snapshot v6 thread notes preserved when importing a v6 snapshot. */
+  threadNotes?: readonly SharedThreadNote[];
   guide: CodeGuideOutput;
   reviewed: boolean[];
 }
@@ -234,7 +237,7 @@ function coerceReviewed(value: unknown, sectionCount: number): boolean[] {
 /** Top-level envelope keys this version reads. Anything else is carried through untouched (see `parseEnvelope`). */
 const KNOWN_ENVELOPE_KEYS = new Set<string>([
   "version", "savedAt", "label", "title", "engine", "model", "headSha", "prUrl", "generatedAt",
-  "customInstructions", "review", "share", "guide", "reviewed",
+  "customInstructions", "review", "share", "threadNotes", "guide", "reviewed",
 ]);
 
 /**
@@ -262,6 +265,13 @@ function parseEnvelope(raw: string): SavedGuideEnvelope | null {
   const sectionCount = guide.sections.length;
   const review = parseSavedReview(obj.review);
   const share = parseSavedShare(obj.share);
+  let threadNotes: SharedThreadNote[] | undefined;
+  if (obj.threadNotes !== undefined) {
+    const parsedNotes = readSharedThreadNotes(obj.threadNotes, "$.threadNotes");
+    if (parsedNotes.problems.length === 0 && parsedNotes.notes.length > 0) {
+      threadNotes = parsedNotes.notes;
+    }
+  }
   const unknown: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(obj)) {
     if (!KNOWN_ENVELOPE_KEYS.has(key)) unknown[key] = value;
@@ -280,6 +290,7 @@ function parseEnvelope(raw: string): SavedGuideEnvelope | null {
     ...(typeof obj.customInstructions === "string" && obj.customInstructions ? { customInstructions: obj.customInstructions } : {}),
     ...(review ? { review } : {}),
     ...(share ? { share } : {}),
+    ...(threadNotes ? { threadNotes } : {}),
     guide: guide as unknown as CodeGuideOutput,
     reviewed: coerceReviewed(obj.reviewed, sectionCount),
   };
@@ -400,6 +411,7 @@ export function buildSavedGuideSnapshot(repoKey: string, envelope: SavedGuideEnv
       generatedAt: envelope.generatedAt ? new Date(envelope.generatedAt).toISOString() : undefined,
       customInstructions: envelope.customInstructions,
     },
+    ...(envelope.threadNotes && envelope.threadNotes.length > 0 ? { threadNotes: envelope.threadNotes } : {}),
   });
 }
 
@@ -477,6 +489,7 @@ export function saveImportedGuide(
       source: snapshot.source,
       patchFile: `${id}.patch`,
     },
+    ...(snapshot.threadNotes && snapshot.threadNotes.length > 0 ? { threadNotes: snapshot.threadNotes } : {}),
     guide: guide as CodeGuideOutput,
     reviewed: coerceReviewed(reviewed, guide.sections.length),
   };

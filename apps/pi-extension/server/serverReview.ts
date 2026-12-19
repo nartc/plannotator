@@ -35,7 +35,7 @@ import { createPiRefCards, handleRefCards, type RefRunner } from "./ref-cards.ts
 import { createRequestHostGuard } from "./request-host-guard.ts";
 import { refuseCrossOriginWrite } from "./request-origin-guard.ts";
 import { createReviewDraftSession, localGitDraftTargetKey, localReviewDraftKeys, prDraftTargetKey, type ReviewDraftKeys } from "../generated/review-draft.ts";
-import { agentSwitchConfigToSave, agentToolSaveFailed, cookieHostConfigWrite, isGuideShareStrictSelfHost, loadConfig, loadConfigOrNull, loadManagedSettingsWithStatus, saveConfig, saveFirstRunSeen, detectGitUser, getServerConfig, parseDisplayOptionsConfig, parsePackageChangesConfig, parseReviewAnalysisConfig, resolveAIEnabled, resolvePackageLookup, resolveSharingEnabled, resolveShareBaseUrl, resolvePasteApiUrl, resolveClaudeSandbox, resolveCursorSandbox, resolveFeedbackHistory, resolveGuideHistory, resolveGuideShareTarget, resolveStrictGuideViewerAssets, resolveGitRemoteCheck, resolveReviewProgress } from "../generated/config.ts";
+import { agentSwitchConfigToSave, agentToolSaveFailed, cookieHostConfigWrite, isGuideShareStrictSelfHost, loadConfig, loadConfigForGuidePolicy, loadManagedSettingsWithStatus, saveConfig, saveFirstRunSeen, detectGitUser, getServerConfig, parseDisplayOptionsConfig, parsePackageChangesConfig, parseReviewAnalysisConfig, resolveAIEnabled, resolvePackageLookup, resolveSharingEnabled, resolveShareBaseUrl, resolvePasteApiUrl, resolveClaudeSandbox, resolveCursorSandbox, resolveFeedbackHistory, resolveGuideHistory, resolveGuideShareTarget, resolveStrictGuideViewerAssets, resolveGitRemoteCheck, resolveReviewProgress } from "../generated/config.ts";
 import { currentPiHost } from "../pi-host.ts";
 import { appendFeedbackRecord, countChangedFiles, deriveFeedbackProject, type FeedbackDecision, type FeedbackReviewTarget } from "../generated/feedback-archive.ts";
 import { getExtraMarkdownExtensions } from "../generated/resolve-file.ts";
@@ -2361,7 +2361,8 @@ export async function startReviewServer(options: {
 					json(res, { error: "This guide cannot be exported: its diff was not retained." }, 404);
 					return;
 				}
-				const viewerRes = resolveStrictGuideViewerAssets(GUIDE_VIEWER_MANIFEST, loadConfigOrNull(), process.env, {
+				const policyConfig = loadConfigForGuidePolicy();
+				const viewerRes = resolveStrictGuideViewerAssets(GUIDE_VIEWER_MANIFEST, policyConfig.ok ? policyConfig.config : null, process.env, {
 					managedStatus: loadManagedSettingsWithStatus(),
 				});
 				if (!viewerRes.ok) {
@@ -2403,9 +2404,9 @@ export async function startReviewServer(options: {
 				json(res, { error: MALFORMED_PATH_ERROR }, 400);
 				return;
 			}
-			const config = loadConfigOrNull();
+			const policyConfig = loadConfigForGuidePolicy();
 			const managedStatus = loadManagedSettingsWithStatus();
-			const target = resolveGuideShareTarget(config, process.env, { requireSelfHost: false, managedStatus });
+			const target = resolveGuideShareTarget(policyConfig.ok ? policyConfig.config : null, process.env, { requireSelfHost: false, managedStatus });
 			const existing = (await guideStore.locateEnvelope(jobId))?.envelope.share;
 			if (!target.ok) {
 				json(res, {
@@ -2433,10 +2434,10 @@ export async function startReviewServer(options: {
 				json(res, { error: MALFORMED_PATH_ERROR }, 400);
 				return;
 			}
-			const config = loadConfigOrNull();
+			const policyConfig = loadConfigForGuidePolicy();
 			const managedStatus = loadManagedSettingsWithStatus();
 			if (req.method === "POST") {
-				const target = resolveGuideShareTarget(config, process.env, { requireSelfHost: false, managedStatus });
+				const target = resolveGuideShareTarget(policyConfig.ok ? policyConfig.config : null, process.env, { requireSelfHost: false, managedStatus });
 				if (!target.ok) {
 					if (target.code === "disabled") {
 						json(res, { error: "sharing disabled" }, 403);
@@ -2526,13 +2527,21 @@ export async function startReviewServer(options: {
 			// may have changed since (or differ from the CLI shell that created
 			// the link), and a 404 from the wrong host would forget a link that
 			// is still live.
+			if (managedStatus.failed) {
+				json(res, { error: `Could not load managed settings (${managedStatus.reason ?? "invalid file"}). No request sent.` }, 500);
+				return;
+			}
+			if (!policyConfig.ok) {
+				json(res, { error: `Could not read config.json (${policyConfig.reason}). No request sent.` }, 500);
+				return;
+			}
 			const located = await guideStore.locateEnvelope(jobId);
 			const record = located?.envelope.share;
 			if (!located || !record) {
 				json(res, { error: "No share link for this guide" }, 404);
 				return;
 			}
-			const rejectRedirects = managedStatus.failed || config === null || isGuideShareStrictSelfHost(config, process.env, managedStatus);
+			const rejectRedirects = isGuideShareStrictSelfHost(policyConfig.config, process.env, managedStatus);
 			try {
 				await unshareGuide(record.id, record.deleteToken, { serviceUrl: record.serviceUrl, rejectRedirects });
 			} catch (e) {

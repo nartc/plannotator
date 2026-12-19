@@ -93,9 +93,11 @@ export function extractRawJsonObjectProperty(rawJson: string, key: string): stri
   if (rawJson[i] !== "{") return null;
   i++;
 
+  let matched: string | null = null;
+  const seenKeys = new Set<string>();
   while (i < n) {
     skipWs();
-    if (rawJson[i] === "}") return null;
+    if (rawJson[i] === "}") return matched;
     if (rawJson[i] !== '"') return null;
     const keyEnd = readStringEnd();
     if (keyEnd < 0) return null;
@@ -105,6 +107,8 @@ export function extractRawJsonObjectProperty(rawJson: string, key: string): stri
     } catch {
       return null;
     }
+    if (seenKeys.has(parsedKey)) return null;
+    seenKeys.add(parsedKey);
     i = keyEnd;
     skipWs();
     if (rawJson[i] !== ":") return null;
@@ -114,7 +118,7 @@ export function extractRawJsonObjectProperty(rawJson: string, key: string): stri
     const valEnd = readValueEnd();
     if (valEnd < 0) return null;
     if (parsedKey === key) {
-      return rawJson.slice(valStart, valEnd);
+      matched = rawJson.slice(valStart, valEnd);
     }
     i = valEnd;
     skipWs();
@@ -122,7 +126,7 @@ export function extractRawJsonObjectProperty(rawJson: string, key: string): stri
       i++;
       continue;
     }
-    if (rawJson[i] === "}") return null;
+    if (rawJson[i] === "}") return matched;
     return null;
   }
   return null;
@@ -310,6 +314,12 @@ export async function loadInboxGuideSnapshotForShare(opts: {
       };
     }
   }
+  if (!ID_PATTERN.test(threadId)) {
+    return {
+      ok: false,
+      error: `Inbox returned an invalid thread_id (${JSON.stringify(threadId)}) for message ${messageId}. Nothing uploaded.`,
+    };
+  }
 
   // Always fetch the thread and verify the exact message and guide.sha256.
   const threadPath = `${prefix}/threads/${threadId}`;
@@ -332,6 +342,18 @@ export async function loadInboxGuideSnapshotForShare(opts: {
     return {
       ok: false,
       error: describeInboxFailure(threadRes.status, threadPayload as Record<string, unknown> | null, `Could not load Inbox thread ${threadId}`),
+    };
+  }
+  const returnedThreadId =
+    typeof threadPayload.thread?.id === "string"
+      ? threadPayload.thread.id
+      : typeof (threadPayload as { id?: unknown }).id === "string"
+        ? (threadPayload as { id: string }).id
+        : null;
+  if (returnedThreadId !== null && returnedThreadId !== threadId) {
+    return {
+      ok: false,
+      error: `Inbox thread response id mismatch: expected ${threadId}, got ${returnedThreadId}. Nothing uploaded.`,
     };
   }
 
@@ -361,7 +383,7 @@ export async function loadInboxGuideSnapshotForShare(opts: {
   if (!rawSnapshotText) {
     return {
       ok: false,
-      error: `Inbox guide response for ${messageId} is missing a raw snapshot object. Nothing uploaded.`,
+      error: `Inbox guide response for ${messageId} is missing a unique raw snapshot object. Nothing uploaded.`,
     };
   }
   const actualRawSha = sha256Utf8Hex(rawSnapshotText);
@@ -372,8 +394,17 @@ export async function loadInboxGuideSnapshotForShare(opts: {
     };
   }
 
-  // Parse the decoded snapshot object directly (`parseGuideSnapshot`, matching useGuideState.ts).
-  const parsed = parseGuideSnapshot(guidePayload.snapshot);
+  // Parse the exact verified raw snapshot substring directly (`parseGuideSnapshot`, matching useGuideState.ts).
+  let verifiedSnapshotObj: unknown;
+  try {
+    verifiedSnapshotObj = JSON.parse(rawSnapshotText);
+  } catch {
+    return {
+      ok: false,
+      error: `Verified snapshot JSON for ${messageId} could not be parsed. Nothing uploaded.`,
+    };
+  }
+  const parsed = parseGuideSnapshot(verifiedSnapshotObj);
   if (!parsed.ok) {
     return {
       ok: false,
@@ -392,6 +423,14 @@ export async function loadInboxGuideSnapshotForShare(opts: {
 
   for (const { reviewId: earlierId, noteCount } of earlierRefs) {
     const roundNum = inboxReviewRound(messages, earlierId);
+    if (!ID_PATTERN.test(earlierId)) {
+      warnings.push(
+        `Warning: earlier review id ${JSON.stringify(earlierId)} (round ${roundNum}) is invalid; ${noteCount} relocated :::note block${noteCount === 1 ? "" : "s"} from that round could not be included.`,
+      );
+      continue;
+    }
+    const earlierMsg = messages.find((m) => m && m.id === earlierId);
+    const expectedEarlierSha = typeof earlierMsg?.guide?.sha256 === "string" ? earlierMsg.guide.sha256 : "";
     const earlierPath = `${prefix}/messages/${earlierId}/guide`;
     try {
       const earlierRes = await inboxFetch(earlierPath);
@@ -401,8 +440,40 @@ export async function loadInboxGuideSnapshotForShare(opts: {
         );
         continue;
       }
-      const earlierJson = (await earlierRes.json().catch(() => null)) as InboxGuideRoutePayload | null;
-      const earlierParsed = earlierJson ? parseGuideSnapshot(earlierJson.snapshot) : null;
+      const earlierRawText = await earlierRes.text();
+      let earlierJson: InboxGuideRoutePayload | null = null;
+      try {
+        const dec = JSON.parse(earlierRawText);
+        if (dec && typeof dec === "object" && !Array.isArray(dec)) earlierJson = dec as InboxGuideRoutePayload;
+      } catch {
+        earlierJson = null;
+      }
+      if (!earlierJson || (earlierJson.message_id !== undefined && earlierJson.message_id !== earlierId)) {
+        warnings.push(
+          `Warning: earlier review ${earlierId} (round ${roundNum}) returned a mismatched message_id; ${noteCount} relocated :::note block${noteCount === 1 ? "" : "s"} from that round could not be included.`,
+        );
+        continue;
+      }
+      const earlierRawSnapshot = extractRawJsonObjectProperty(earlierRawText, "snapshot");
+      if (!earlierRawSnapshot) {
+        warnings.push(
+          `Warning: earlier review ${earlierId} (round ${roundNum}) returned an invalid snapshot payload; ${noteCount} relocated :::note block${noteCount === 1 ? "" : "s"} from that round could not be included.`,
+        );
+        continue;
+      }
+      if (expectedEarlierSha && sha256Utf8Hex(earlierRawSnapshot) !== expectedEarlierSha) {
+        warnings.push(
+          `Warning: earlier review ${earlierId} (round ${roundNum}) failed snapshot SHA-256 verification; ${noteCount} relocated :::note block${noteCount === 1 ? "" : "s"} from that round could not be included.`,
+        );
+        continue;
+      }
+      let earlierSnapshotObj: unknown;
+      try {
+        earlierSnapshotObj = JSON.parse(earlierRawSnapshot);
+      } catch {
+        earlierSnapshotObj = null;
+      }
+      const earlierParsed = earlierSnapshotObj ? parseGuideSnapshot(earlierSnapshotObj) : null;
       if (!earlierParsed || !earlierParsed.ok) {
         warnings.push(
           `Warning: earlier review ${earlierId} (round ${roundNum}) returned an unreadable snapshot; ${noteCount} relocated :::note block${noteCount === 1 ? "" : "s"} from that round could not be included.`,

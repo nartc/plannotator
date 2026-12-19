@@ -4,7 +4,7 @@ import { decrypt } from "@plannotator/shared/crypto";
 import { parseGuideSnapshot } from "@plannotator/shared/guide-format";
 import { FIXTURE_V1_PR } from "@plannotator/shared/guide-format-fixtures";
 import { GUIDE_VIEWER_MANIFEST } from "@plannotator/shared/guide-viewer-manifest";
-import { GuideShareError, shareGuide, unshareGuide, verifyGuideViewerPin } from "./guide-share";
+import { GuideShareError, shareGuide, unshareBeforeDelete, unshareGuide, verifyGuideViewerPin } from "./guide-share";
 
 const SERVICE = "https://guides.example.test";
 
@@ -153,15 +153,35 @@ describe("self-host upload auth, redirect & origin guards, and viewer pin prefli
     expect(svc.calls[0].headers.authorization).toBe("Bearer my-upload-token");
     expect(res.url.startsWith(`${SERVICE}/g/AbCdEfGhIjKlMnOpQrStUv#key=`)).toBe(true);
 
-    // Mismatched response origin is rejected.
-    const badOrigin = await shareGuide(FIXTURE_V1_PR, {
-      serviceUrl: SERVICE,
-      mode: "encrypted",
-      viewer: GUIDE_VIEWER_MANIFEST,
-      validateResponseOrigin: true,
-      fetch: fakeService(() => created({ url: "https://evil.example/g/AbCdEfGhIjKlMnOpQrStUv" })).fetch,
-    }).catch((e) => e);
-    expect(badOrigin).toBeInstanceOf(GuideShareError);
+    // Mismatched response origin, mismatched ID, fragment/query, empty deleteToken, or non-object JSON are rejected.
+    for (const badResp of [
+      () => created({ url: "https://evil.example/g/AbCdEfGhIjKlMnOpQrStUv" }),
+      () => created({ id: "OtherId0123456789abcde", url: `${SERVICE}/g/AbCdEfGhIjKlMnOpQrStUv` }),
+      () => created({ url: `${SERVICE}/g/AbCdEfGhIjKlMnOpQrStUv#injected` }),
+      () => created({ url: `${SERVICE}/g/AbCdEfGhIjKlMnOpQrStUv?x=1` }),
+      () => created({ deleteToken: "" }),
+      () => new Response("null", { status: 201, headers: { "Content-Type": "application/json" } }),
+    ]) {
+      const err = await shareGuide(FIXTURE_V1_PR, {
+        serviceUrl: SERVICE,
+        mode: "encrypted",
+        viewer: GUIDE_VIEWER_MANIFEST,
+        validateResponseOrigin: true,
+        fetch: fakeService(badResp).fetch,
+      }).catch((e) => e);
+      expect(err).toBeInstanceOf(GuideShareError);
+    }
+
+    // unshareBeforeDelete defaults to rejecting redirects so delete tokens never leak across redirects.
+    let seenRedirect: RequestRedirect | undefined;
+    await unshareBeforeDelete(
+      { id: "AbCdEfGhIjKlMnOpQrStUv", url: `${SERVICE}/g/AbCdEfGhIjKlMnOpQrStUv`, deleteToken: "tok-1", serviceUrl: SERVICE },
+      (async (_input: string | URL | Request, init?: RequestInit) => {
+        seenRedirect = init?.redirect;
+        return new Response(null, { status: 204 });
+      }) as unknown as typeof fetch,
+    );
+    expect(seenRedirect).toBe("error");
 
     // Redirect on POST is rejected when rejectRedirects is true.
     const redirected = await shareGuide(FIXTURE_V1_PR, {

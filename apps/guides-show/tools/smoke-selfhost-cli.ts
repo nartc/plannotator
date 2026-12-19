@@ -47,16 +47,20 @@ if (originUrl.hostname !== 'localhost' && originUrl.hostname !== '127.0.0.1') {
 }
 
 const devVarsPath = resolve(import.meta.dirname, '../.dev.vars');
-if (existsSync(devVarsPath)) {
-  const devVars = readFileSync(devVarsPath, 'utf-8');
-  const match = /^GUIDE_UPLOAD_TOKEN_SHA256\s*=\s*([0-9a-f]{64})\s*$/im.exec(devVars);
-  if (match) {
-    const expected = createHash('sha256').update(token, 'utf8').digest('hex');
-    if (expected !== match[1]!.toLowerCase()) {
-      console.error('smoke-selfhost-cli: DISPOSABLE_UPLOAD_TOKEN SHA-256 does not match apps/guides-show/.dev.vars');
-      process.exit(1);
-    }
-  }
+if (!existsSync(devVarsPath)) {
+  console.error('smoke-selfhost-cli: apps/guides-show/.dev.vars is required to verify DISPOSABLE_UPLOAD_TOKEN digest');
+  process.exit(1);
+}
+const devVars = readFileSync(devVarsPath, 'utf-8');
+const match = /^GUIDE_UPLOAD_TOKEN_SHA256\s*=\s*([0-9a-f]{64})\s*$/im.exec(devVars);
+if (!match) {
+  console.error('smoke-selfhost-cli: apps/guides-show/.dev.vars is missing a valid 64-hex GUIDE_UPLOAD_TOKEN_SHA256');
+  process.exit(1);
+}
+const expected = createHash('sha256').update(token, 'utf8').digest('hex');
+if (expected !== match[1]!.toLowerCase()) {
+  console.error('smoke-selfhost-cli: DISPOSABLE_UPLOAD_TOKEN SHA-256 does not match apps/guides-show/.dev.vars');
+  process.exit(1);
 }
 
 const smokeDir = mkdtempSync(join(tmpdir(), 'plannotator-selfhost-smoke-'));
@@ -182,7 +186,7 @@ try {
     console.error(`strict CLI unshare failed (exit ${removed.code}): ${removed.stderr}`);
     process.exit(1);
   }
-  const afterDel = await fetch(`${origin}/api/g/${created.id}`);
+  const afterDel = await guardedFetch(`${origin}/api/g/${created.id}`, { redirect: 'manual' });
   if (afterDel.status !== 404) {
     console.error(`expected 404 after unshare, got ${afterDel.status}`);
     process.exit(1);

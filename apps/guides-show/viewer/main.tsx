@@ -38,7 +38,7 @@ import {
 } from '@plannotator/core/guide-format';
 import type { GuideOverviewDiagram } from '@plannotator/core/guide';
 import { GuideSectionSkeleton, GuideViewer, type GuideDiffRendererContext } from '@plannotator/guide-viewer';
-import { ReadOnlyDiffRenderer, type ReadOnlyDiffRendererExtraProps } from './ReadOnlyDiffRenderer';
+import { getReadOnlyDiffRendererProps, ReadOnlyDiffRenderer, type ReadOnlyDiffRendererExtraProps } from './ReadOnlyDiffRenderer';
 import { PortableWorkerPool, preparePortableWorkerFactory } from './portablePool';
 
 type HostedModule = typeof import('./hosted');
@@ -160,11 +160,13 @@ function App({
   workerFactory,
   hostedMod,
   contextNotesMod,
+  notesLoadFailed,
 }: {
   snapshot: GuideSnapshot;
   workerFactory: (() => Worker) | null;
   hostedMod: HostedModule | null;
   contextNotesMod: ViewerContextNotesModule | null;
+  notesLoadFailed: boolean;
 }) {
   // Only a hosted page offers the download: a downloaded file IS the export.
   // The attribution link is on every guides.show-rendered page (portable and
@@ -178,25 +180,36 @@ function App({
     </>
   );
   const renderGuide = (
-    getDiffRendererProps?: (ctx: GuideDiffRendererContext) => ReadOnlyDiffRendererExtraProps,
+    getDiffRendererProps: (ctx: GuideDiffRendererContext) => ReadOnlyDiffRendererExtraProps = getReadOnlyDiffRendererProps,
   ) => (
-    <GuideViewer
-      snapshot={snapshot}
-      DiffRenderer={ReadOnlyDiffRenderer}
-      getDiffRendererProps={getDiffRendererProps}
-      sourceLine={<SourceLine snapshot={snapshot} />}
-      headerActions={headerActions}
-      renderOverviewDiagram={renderOverviewDiagram}
-      renderChapterDiagram={renderChapterDiagram}
-      className="min-h-screen bg-background text-foreground"
-    />
+    <>
+      {notesLoadFailed && (
+        <div
+          role="status"
+          data-testid="guide-notes-load-error"
+          className="border-b border-border bg-muted/60 px-4 py-2 text-center text-xs text-muted-foreground"
+        >
+          Inline review notes could not be loaded. Reload the page to try again.
+        </div>
+      )}
+      <GuideViewer
+        snapshot={snapshot}
+        DiffRenderer={ReadOnlyDiffRenderer}
+        getDiffRendererProps={getDiffRendererProps}
+        sourceLine={<SourceLine snapshot={snapshot} />}
+        headerActions={headerActions}
+        renderOverviewDiagram={renderOverviewDiagram}
+        renderChapterDiagram={renderChapterDiagram}
+        className="min-h-screen bg-background text-foreground"
+      />
+    </>
   );
   const view = contextNotesMod ? (
     <contextNotesMod.ViewerWithContextNotes snapshot={snapshot}>
       {(getDiffRendererProps) => renderGuide(getDiffRendererProps)}
     </contextNotesMod.ViewerWithContextNotes>
   ) : (
-    renderGuide()
+    renderGuide(getReadOnlyDiffRendererProps)
   );
   return workerFactory ? <PortableWorkerPool workerFactory={workerFactory}>{view}</PortableWorkerPool> : view;
 }
@@ -245,7 +258,21 @@ async function boot() {
     // Hosted encrypted page: the host stamped WHERE the ciphertext is; the key
     // is ours alone (URL fragment, never sent). Skeleton while it travels.
     skeleton(undefined);
-    hostedMod = await hostedModPromise;
+    try {
+      hostedMod = await hostedModPromise;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      root.render(
+        shell(
+          <ErrorCard
+            title="This guide could not be opened"
+            detail={`Could not load the hosted viewer module (${detail}). Reload the page to try again.`}
+          />,
+          undefined,
+        ),
+      );
+      return;
+    }
     const loaded = await hostedMod!.loadHostedEncryptedSnapshot(page.payloadUrl, location.hash);
     switch (loaded.kind) {
       case 'missing-key':
@@ -281,15 +308,23 @@ async function boot() {
   //    browser lets us construct one, so show the guide's own loading state
   //    meanwhile instead of the plain-text fallback.
   skeleton(palette);
+  const wantsNotes = snapshotHasInlineNotes(parsed.value);
+  let notesLoadFailed = false;
   const [workerFactory, resolvedHostedMod, contextNotesMod] = await Promise.all([
     preparePortableWorkerFactory(),
     hostedMod ? Promise.resolve(hostedMod) : hostedModPromise.catch(() => null),
-    snapshotHasInlineNotes(parsed.value) ? import('./ViewerContextNotes').catch(() => null) : Promise.resolve(null),
+    wantsNotes
+      ? import('./ViewerContextNotes').catch(() => {
+          notesLoadFailed = true;
+          return null;
+        })
+      : Promise.resolve(null),
   ]);
   // 4. Render. Observable for smoke tests and support: which highlighting path
   //    this page took, and whether it is a hosted page.
   document.documentElement.dataset.pgrHighlighter = workerFactory ? 'worker' : 'main-thread';
   if (hosted) document.documentElement.dataset.pgrHosted = encrypted ? 'encrypted' : 'plain';
+  if (notesLoadFailed) document.documentElement.dataset.pgrNotesError = '1';
   root.render(
     shell(
       <App
@@ -297,6 +332,7 @@ async function boot() {
         workerFactory={workerFactory}
         hostedMod={hosted ? resolvedHostedMod : null}
         contextNotesMod={contextNotesMod}
+        notesLoadFailed={notesLoadFailed}
       />,
       palette,
     ),

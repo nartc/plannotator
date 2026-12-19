@@ -756,10 +756,16 @@ export function parseGuideSnapshot(input: unknown, options: GuideSnapshotParseOp
   const theme = parseTheme(s.value.theme);
   if (isFail(theme)) return theme;
   let threadNotes: SharedThreadNote[] | undefined;
-  if (s.value.threadNotes !== undefined) {
+  if (version === GUIDE_SNAPSHOT_THREAD_NOTES_VERSION) {
+    if (s.value.threadNotes === undefined) {
+      return fail("$.threadNotes", "Version 6 snapshots require a non-empty threadNotes array");
+    }
     const read = readSharedThreadNotes(s.value.threadNotes, "$.threadNotes");
     if (read.problems.length > 0) return fail("$.threadNotes", read.problems[0]!);
-    if (read.notes.length > 0) threadNotes = read.notes;
+    if (read.notes.length === 0) {
+      return fail("$.threadNotes", "Version 6 snapshots require at least one thread note");
+    }
+    threadNotes = read.notes;
   }
   return {
     ok: true,
