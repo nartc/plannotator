@@ -89,6 +89,9 @@ packages/ui/inbox-thread.css
 packages/ui/components/html-viewer/bridge-script.asset.js
 packages/ui/components/html-viewer/bridge-script.lite.ts
 .wrangler/
+apps/guides-show/wrangler.selfhost.jsonc
+apps/guides-show/selfhost.env
+apps/guides-show/.dev.vars
 
 # The guides.show viewer pin, generated (never committed: its hashes move with
 # every viewer change, so a committed copy conflicted across open PRs).

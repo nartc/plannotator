@@ -174,6 +174,18 @@ describe('GuideExportButton', () => {
     expect(calls.filter((c) => c.url.endsWith('/share')).map((c) => c.body)).toEqual([{ public: true }]);
   });
 
+  test.skipIf(!hasDom)('strict encryptedOnly hides "Allow link previews" and always creates encrypted', async () => {
+    const calls = stubFetch({
+      shareInfo: () => Response.json({ enabled: true, serviceUrl: 'https://guides.nartchome.workers.dev', encryptedOnly: true }),
+      share: () => Response.json({ id: 'abc', url: 'https://guides.nartchome.workers.dev/g/abc#key=k', deleteToken: 'tok-1', bytes: 1, recorded: true }),
+    });
+    await render('job-1');
+    await click(shareButton());
+    expect(document.querySelector('[data-testid="guide-share-public"]')).toBeNull();
+    await click(document.querySelector('[data-testid="guide-share-create"]'));
+    expect(calls.filter((c) => c.url.endsWith('/share')).map((c) => c.body)).toEqual([{}]);
+  });
+
   test.skipIf(!hasDom)('shows the server error inline and does not pretend a link exists', async () => {
     stubFetch({ share: () => Response.json({ error: 'sharing disabled' }, { status: 403 }) });
     await render('job-1');

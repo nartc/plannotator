@@ -30,7 +30,9 @@ import { parseDiffToFiles, patchBlobIds, type DiffFile, type PatchBlobIds } from
 import { forgeRefKey, parseForgeRefUrl } from "@plannotator/core/forge-ref-card";
 import { GUIDE_SCHEMA_JSON } from "@plannotator/core/guide-prompt";
 import {
+  GUIDE_SNAPSHOT_CHAPTER_DIAGRAM_VERSION,
   GUIDE_SNAPSHOT_DRAWN_VERSION,
+  GUIDE_SNAPSHOT_NOTES_VERSION,
   GUIDE_SNAPSHOT_OVERVIEW_VERSION,
   GUIDE_SNAPSHOT_VERSION,
   guideDiagramIsDrawn,
@@ -135,6 +137,15 @@ export type InboxGuideCheck = { ok: true; snapshot: GuideSnapshot } | { ok: fals
 /** The snapshot versions read while Code review is off: the release before Show me's. */
 const OFF_SNAPSHOT_VERSIONS = [GUIDE_SNAPSHOT_VERSION, GUIDE_SNAPSHOT_OVERVIEW_VERSION] as const;
 
+/** The snapshot versions accepted on `submit_guide` while Code review is on (v6 `threadNotes` is export-only). */
+const INBOX_SNAPSHOT_VERSIONS = [
+  GUIDE_SNAPSHOT_VERSION,
+  GUIDE_SNAPSHOT_OVERVIEW_VERSION,
+  GUIDE_SNAPSHOT_DRAWN_VERSION,
+  GUIDE_SNAPSHOT_NOTES_VERSION,
+  GUIDE_SNAPSHOT_CHAPTER_DIAGRAM_VERSION,
+] as const;
+
 /**
  * A guide as an agent sent it, checked by Plannotator's own code. `cwd` is the
  * project root, where `buildAuthoredGuideSnapshot` reads provenance (origin,
@@ -153,7 +164,8 @@ export function checkInboxGuide(input: { snapshot?: unknown; guide?: unknown; pa
   if (hasSnapshot) {
     // A drawn overview picture (format version 3) is code review's: off, the parse reads versions 1 and 2 only,
     // and a version 3 is refused in the release-before-Show-me's own words ("Unsupported snapshot version: 3").
-    const parseOptions = options.codeReview ? {} : { versions: OFF_SNAPSHOT_VERSIONS };
+    // Snapshot v6 (`threadNotes`) is strictly export-only: Inbox derives thread notes from thread messages.
+    const parseOptions = { versions: options.codeReview ? INBOX_SNAPSHOT_VERSIONS : OFF_SNAPSHOT_VERSIONS };
     const parsed = typeof input.snapshot === "string" ? parseGuideSnapshotJson(input.snapshot, parseOptions) : parseGuideSnapshot(input.snapshot, parseOptions);
     if (!parsed.ok) return { ok: false, error: `Invalid guide snapshot (${parsed.error.path}): ${parsed.error.message}` };
     const snapshot = keepNotes ? parsed.value : snapshotWithoutNotes(parsed.value);
@@ -203,11 +215,16 @@ export function checkInboxGuide(input: { snapshot?: unknown; guide?: unknown; pa
   return keepNotes ? withAuthoredNotes(withDiagrams.snapshot, raw) : withDiagrams;
 }
 
-/** A snapshot with its notes left out, at the version it has without them (unchanged when it has none); null if that fails its parse. */
-function snapshotWithoutNotes(snapshot: GuideSnapshot): GuideSnapshot | null {
-  if (!snapshot.guide.sections.some((section) => section.diffs.some((ref) => ref.notes !== undefined))) return snapshot;
-  const guide = { ...snapshot.guide, sections: snapshot.guide.sections.map((section) => ({ ...section, diffs: section.diffs.map(({ notes: _notes, ...ref }) => ref) })) };
-  const parsed = parseGuideSnapshot({ ...snapshot, version: guideSnapshotVersionFor(guide), guide });
+/** A snapshot with its notes (and any threadNotes) left out, at the version it has without them (unchanged when it has none); null if that fails its parse. */
+export function snapshotWithoutNotes(snapshot: GuideSnapshot): GuideSnapshot | null {
+  const hasDiffNotes = snapshot.guide.sections.some((section) => section.diffs.some((ref) => ref.notes !== undefined));
+  const hasThreadNotes = snapshot.threadNotes !== undefined;
+  if (!hasDiffNotes && !hasThreadNotes) return snapshot;
+  const guide = hasDiffNotes
+    ? { ...snapshot.guide, sections: snapshot.guide.sections.map((section) => ({ ...section, diffs: section.diffs.map(({ notes: _notes, ...ref }) => ref) })) }
+    : snapshot.guide;
+  const { threadNotes: _threadNotes, ...rest } = snapshot;
+  const parsed = parseGuideSnapshot({ ...rest, version: guideSnapshotVersionFor(guide), guide });
   return parsed.ok ? parsed.value : null;
 }
 
@@ -596,7 +613,7 @@ export async function inboxGuideRoute(
   if (text === null) return answer({ error: "The guided review is missing from the store.", code: "guide_not_found" }, 404);
   // `code_review`: this Inbox's Code review switch, which decides the review's verdict, Viewed ticks and Post here (a
   // linked machine's window reads it with the snapshot, so it offers only what this Inbox takes).
-  return new Response(`{"message_id":${JSON.stringify(message.id)},"guide":${JSON.stringify(message.guide)},"code_review":${codeReviewOn() ? "true" : "false"},"snapshot":${text}}`, { headers: JSON_HEADERS });
+  return new Response(`{"message_id":${JSON.stringify(message.id)},"thread_id":${JSON.stringify(message.thread_id)},"guide":${JSON.stringify(message.guide)},"code_review":${codeReviewOn() ? "true" : "false"},"snapshot":${text}}`, { headers: JSON_HEADERS });
 }
 
 /**

@@ -19,13 +19,18 @@
  * stale ("The code here changed after this answer"); a place not known draws
  * nothing in the diff.
  */
-import { diffHunkLines, isLineRangeInPatch } from '@plannotator/core/diff-files';
+import { isLineRangeInPatch } from '@plannotator/core/diff-files';
 import type { GuideSnapshot } from '@plannotator/core/guide-format';
-import { inboxNoteBlocks, type InboxNoteSide } from '@plannotator/core/inbox-context-notes';
-import { replyWords } from '@plannotator/core/inbox-folding';
+import {
+  projectInboxThreadNotes,
+  reviewDrawnOn,
+  sideLines,
+  type InboxNoteSide,
+} from '@plannotator/core/inbox-context-notes';
 import type { InboxPullRiskJudgment } from '@plannotator/core/inbox-types';
-import { anchorLines, shiftLines } from '@plannotator/core/line-anchor';
 import { agentName, clockTime, monthDay } from '../format';
+
+export { reviewDrawnOn, sideLines };
 
 export type ContextNoteWriter = 'guide' | 'risk' | 'thread';
 
@@ -76,18 +81,6 @@ export function rangeWord(lines: readonly [number, number]): string {
 /** A path's last part. */
 export function baseName(path: string): string {
   return path.slice(path.lastIndexOf('/') + 1);
-}
-
-/** A file's lines on one side as the patch shows them (`new`: context and additions; `old`: context and removals). */
-export function sideLines(patch: string, side: InboxNoteSide): Map<number, string> {
-  const out = new Map<number, string>();
-  for (const hunk of diffHunkLines(patch) ?? []) {
-    for (const line of hunk.lines) {
-      if (side === 'new' && line.kind !== 'del') out.set(line.newLine, line.text);
-      if (side === 'old' && line.kind !== 'add') out.set(line.oldLine, line.text);
-    }
-  }
-  return out;
 }
 
 /** Whether a note's lines are in this file's diff, on its side, inside one hunk. */
@@ -141,32 +134,7 @@ export interface NoteMessage {
   body?: string;
   reply_to?: string | null;
   author: { kind: string };
-  guide?: { review?: unknown } | null;
-}
-
-/** The first words of what the person said, one line, for "you asked “…”". */
-function firstWords(body: string | undefined, max = 60): string | undefined {
-  const line = (body ?? '').split('\n').map((l) => l.trim()).find((l) => l && !l.startsWith('#') && !l.startsWith(':::') && !l.startsWith('```'));
-  if (!line) return undefined;
-  const chars = Array.from(line.replace(/\s+/g, ' '));
-  return chars.length > max ? `${chars.slice(0, max - 1).join('').trimEnd()}…` : chars.join('');
-}
-
-/**
- * The review a message's notes count their lines in: the newest review at or before message `through`. Not found,
- * or before any review: the newest review the thread had at `at`. Null with neither.
- */
-export function reviewDrawnOn(
-  through: string | null | undefined,
-  messages: readonly { id: string; created_at?: string; guide?: { review?: unknown } | null }[],
-  at?: string,
-): string | null {
-  for (let i = through ? messages.findIndex((message) => message.id === through) : -1; i >= 0; i -= 1) {
-    if (messages[i]!.guide?.review) return messages[i]!.id;
-  }
-  const stored = at ? Date.parse(at) : NaN;
-  const before = messages.filter((message) => message.guide?.review && message.created_at && Date.parse(message.created_at) <= stored);
-  return before.at(-1)?.id ?? null;
+  guide?: { review?: true } | null;
 }
 
 /**
@@ -184,56 +152,7 @@ export function threadNotes(input: {
   round: (reviewId: string) => number;
   earlier: (reviewId: string) => readonly NoteFile[] | undefined;
 }): ContextNote[] {
-  const { messages, reviewId, files } = input;
-  const at = messages.findIndex((m) => m.id === reviewId);
-  if (at < 0) return [];
-  const out: ContextNote[] = [];
-  for (const message of messages) {
-    if (message.author.kind !== 'agent') continue;
-    const blocks = inboxNoteBlocks(message.body);
-    if (blocks.length === 0) continue;
-    const drawnOn = reviewDrawnOn(message.id, messages, message.created_at);
-    if (!drawnOn) continue;
-    const drawnAt = messages.findIndex((m) => m.id === drawnOn);
-    if (drawnAt < 0 || drawnAt > at) continue;
-    const asked = message.reply_to ? messages.find((m) => m.id === message.reply_to && m.author.kind === 'person') : undefined;
-    blocks.forEach((block, k) => {
-      const base: ContextNote = {
-        id: `t-${message.id}-${k}`,
-        writer: 'thread',
-        file: block.file,
-        side: block.side,
-        lineStart: block.lineStart,
-        lineEnd: block.lineEnd,
-        text: block.text,
-        agent: input.agent(message),
-        message: message.id,
-        ...(message.created_at ? { at: message.created_at } : {}),
-        // The person's words only: never the sentence the Inbox wrote after them for the agent.
-        ...(asked ? { asked: firstWords(replyWords(asked.body ?? '')) } : {}),
-      };
-      if (drawnOn === reviewId) {
-        if (inDiff(files, block.file, block.side, block.lineStart, block.lineEnd)) out.push(base);
-        return;
-      }
-      const earlierFiles = input.earlier(drawnOn);
-      if (!earlierFiles) return;
-      const before = earlierFiles.find((f) => f.path === block.file);
-      const now = files.find((f) => f.path === block.file);
-      if (!before || !now) return;
-      const was = sideLines(before.patch, block.side);
-      const is = sideLines(now.patch, block.side);
-      const lines: [number, number] = [block.lineStart, block.lineEnd];
-      const same = anchorLines(lines, was, is);
-      if (same) {
-        out.push({ ...base, lineStart: same[0], lineEnd: same[1] });
-        return;
-      }
-      const shifted = shiftLines(lines, was, is);
-      if (shifted) out.push({ ...base, lineStart: shifted[0], lineEnd: shifted[1], stale: { round: input.round(drawnOn), lines } });
-    });
-  }
-  return out;
+  return projectInboxThreadNotes(input);
 }
 
 /**

@@ -1,7 +1,12 @@
 import React from 'react';
-import { AllFilesCodeView } from '@plannotator/review-editor/components/AllFilesCodeView';
+import { AllFilesCodeView, type AllFilesCodeViewProps } from '@plannotator/review-editor/components/AllFilesCodeView';
 import { useConfigValue } from '@plannotator/ui/config';
 import type { GuideDiffRendererProps } from '@plannotator/guide-viewer/host';
+
+export interface ReadOnlyDiffRendererExtraProps {
+  contextNotes?: AllFilesCodeViewProps['contextNotes'];
+  renderContextNote?: AllFilesCodeViewProps['renderContextNote'];
+}
 
 const EMPTY_ANNOTATIONS: never[] = [];
 const noop = () => {};
@@ -39,7 +44,7 @@ function useNarrowViewport(): boolean {
   return narrow;
 }
 
-export const ReadOnlyDiffRenderer: React.FC<GuideDiffRendererProps> = (props) => {
+export const ReadOnlyDiffRenderer: React.FC<GuideDiffRendererProps & ReadOnlyDiffRendererExtraProps> = (props) => {
   const configuredDiffStyle = useConfigValue('diffStyle');
   const diffStyle = useNarrowViewport() ? 'unified' : configuredDiffStyle;
   const diffOverflow = useConfigValue('diffOverflow');
@@ -77,5 +82,5 @@ export const ReadOnlyDiffRenderer: React.FC<GuideDiffRendererProps> = (props) =>
   );
 };
 
-/** The guide chain forwards no extra props to a read-only renderer. */
-export const getReadOnlyDiffRendererProps = (): Record<string, never> => ({});
+/** Default empty extra props when a file carries no inline context notes. */
+export const getReadOnlyDiffRendererProps = (): ReadOnlyDiffRendererExtraProps => ({});

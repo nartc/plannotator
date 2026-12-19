@@ -2712,7 +2712,16 @@ if (args[0] === "sessions") {
   // The guide CLI parses its own flags, and `--json` is one of them; `args`
   // had the annotate gate flags (`--json` included) stripped above, so hand
   // it everything after "guide" from the raw argv instead.
-  const result = await runGuideCli(rawArgs.slice(rawArgs.indexOf("guide") + 1), process.env, process.env.PLANNOTATOR_CWD || process.cwd());
+  let cachedInboxFetch: ((path: string, init?: { method?: string; body?: string }) => Promise<Response>) | null = null;
+  const inboxFetch = async (path: string, init?: { method?: string; body?: string }) => {
+    if (!cachedInboxFetch) {
+      const { localRouteFetch } = await import("./inbox-route-fetch");
+      const entry = await ensureInboxRunning(getPlannotatorDataDir());
+      cachedInboxFetch = localRouteFetch(entry.port, 30_000);
+    }
+    return cachedInboxFetch(path, init);
+  };
+  const result = await runGuideCli(rawArgs.slice(rawArgs.indexOf("guide") + 1), process.env, process.env.PLANNOTATOR_CWD || process.cwd(), { inboxFetch });
   // `guide export --out -` prints the whole Guided Review as HTML.
   if (result.stdout) await writeWholeToStdout(result.stdout);
   if (result.stderr) process.stderr.write(result.stderr);

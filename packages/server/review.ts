@@ -154,16 +154,23 @@ import {
   transformClaudeFindings,
 } from "./claude-review";
 import { createGuideSession, GUIDE_EMPTY_OUTPUT_ERROR } from "./guide/guide-review";
-import { GuideShareError, shareGuide, unshareBeforeDelete, unshareGuide } from "./guide/guide-share";
+import { GuideShareError, shareGuide, unshareBeforeDelete, unshareGuide, verifyGuideViewerPin } from "./guide/guide-share";
 import { createGuideStoreSession, normalizeGuideTitle, SAVED_GUIDE_ID_PREFIX, updateGuideShare } from "@plannotator/shared/guide-store";
 import { assertReviewGuide, reviewReaderUrl } from "@plannotator/shared/review-guide-open";
-import { resolveGuideShareUrl, resolveShareBaseUrl, resolveSharingEnabled } from "@plannotator/shared/config";
+import {
+  isGuideShareStrictSelfHost,
+  loadConfigOrNull,
+  loadManagedSettingsWithStatus,
+  resolveGuideShareTarget,
+  resolveShareBaseUrl,
+  resolveSharingEnabled,
+  resolveStrictGuideViewerAssets,
+} from "@plannotator/shared/config";
 import {
   buildGuideSnapshot,
   createGuideHtml,
   detectGuideLanguages,
   guideExportFilename,
-  resolveGuideViewerAssets,
   type GuideLaunchReview,
   type GuideSnapshot,
   type GuideSnapshotSource,
@@ -2426,8 +2433,13 @@ export async function startReviewServer(
             if (!snapshot) {
               return Response.json({ error: "This guide cannot be exported: its diff was not retained." }, { status: 404 });
             }
-            const viewer = resolveGuideViewerAssets(GUIDE_VIEWER_MANIFEST, { baseUrl: process.env.PLANNOTATOR_GUIDE_VIEWER_URL });
-            const html = createGuideHtml(snapshot, { viewer });
+            const viewerRes = resolveStrictGuideViewerAssets(GUIDE_VIEWER_MANIFEST, loadConfigOrNull(), process.env, {
+              managedStatus: loadManagedSettingsWithStatus(),
+            });
+            if (!viewerRes.ok) {
+              return Response.json({ error: viewerRes.message }, { status: 500 });
+            }
+            const html = createGuideHtml(snapshot, { viewer: viewerRes.viewer });
             const filename = guideExportFilename(snapshot.guide.title);
             if (guideExportMatch[2] === "export-info") {
               return Response.json({
@@ -2457,11 +2469,21 @@ export async function startReviewServer(
           if (guideShareMatch && guideShareMatch[2] === "share-info" && req.method === "GET") {
             const jobId = decodePathSegment(guideShareMatch[1]);
             if (jobId === null) return Response.json({ error: MALFORMED_PATH_ERROR }, { status: 400 });
-            const config = loadConfig();
+            const config = loadConfigOrNull();
+            const managedStatus = loadManagedSettingsWithStatus();
+            const target = resolveGuideShareTarget(config, process.env, { requireSelfHost: false, managedStatus });
             const existing = (await guideStore.locateEnvelope(jobId))?.envelope.share;
+            if (!target.ok) {
+              return Response.json({
+                enabled: false,
+                serviceUrl: "",
+                ...(existing ? { existing: { url: existing.url, createdAt: existing.createdAt } } : {}),
+              });
+            }
             return Response.json({
-              enabled: resolveSharingEnabled(config),
-              serviceUrl: resolveGuideShareUrl(config),
+              enabled: true,
+              serviceUrl: target.serviceUrl,
+              ...(target.strict ? { encryptedOnly: true } : {}),
               ...(existing ? { existing: { url: existing.url, createdAt: existing.createdAt } } : {}),
             });
           }
@@ -2471,10 +2493,18 @@ export async function startReviewServer(
             }
             const jobId = decodePathSegment(guideShareMatch[1]);
             if (jobId === null) return Response.json({ error: MALFORMED_PATH_ERROR }, { status: 400 });
-            const config = loadConfig();
-            const serviceUrl = resolveGuideShareUrl(config);
+            const config = loadConfigOrNull();
+            const managedStatus = loadManagedSettingsWithStatus();
             if (req.method === "POST") {
-              if (!resolveSharingEnabled(config)) return Response.json({ error: "sharing disabled" }, { status: 403 });
+              const target = resolveGuideShareTarget(config, process.env, { requireSelfHost: false, managedStatus });
+              if (!target.ok) {
+                if (target.code === "disabled") return Response.json({ error: "sharing disabled" }, { status: 403 });
+                if (target.code === "config_error" || target.code === "managed_error") {
+                  return Response.json({ error: target.message }, { status: 500 });
+                }
+                return Response.json({ error: target.message }, { status: 400 });
+              }
+              const serviceUrl = target.serviceUrl;
               // Every body field is optional, so no body at all means the defaults.
               let body: { public?: unknown; ttlSeconds?: unknown };
               try {
@@ -2486,6 +2516,9 @@ export async function startReviewServer(
                 return Response.json({ error: "Invalid JSON" }, { status: 400 });
               }
               if (body.public !== undefined && typeof body.public !== "boolean") return Response.json({ error: "public must be a boolean" }, { status: 400 });
+              if (target.strict && body.public === true) {
+                return Response.json({ error: "Public unencrypted shares are disabled in strict self-host mode." }, { status: 400 });
+              }
               if (body.ttlSeconds !== undefined && (typeof body.ttlSeconds !== "number" || !Number.isSafeInteger(body.ttlSeconds) || body.ttlSeconds <= 0)) {
                 return Response.json({ error: "ttlSeconds must be a positive integer" }, { status: 400 });
               }
@@ -2502,11 +2535,17 @@ export async function startReviewServer(
                 return Response.json({ error: "This guide cannot be shared: its diff was not retained." }, { status: 404 });
               }
               try {
+                if (target.strict) {
+                  await verifyGuideViewerPin(target.origin, GUIDE_VIEWER_MANIFEST);
+                }
                 const shared = await shareGuide(snapshot, {
                   serviceUrl,
                   mode: body.public === true ? "plain" : "encrypted",
                   ...(body.ttlSeconds !== undefined ? { ttlSeconds: body.ttlSeconds } : {}),
                   viewer: GUIDE_VIEWER_MANIFEST,
+                  uploadToken: target.uploadToken,
+                  rejectRedirects: target.strict,
+                  validateResponseOrigin: target.strict,
                 });
                 // `recorded` tells the client whether this Plannotator can
                 // remove the link later; without an envelope (guide history
@@ -2535,8 +2574,9 @@ export async function startReviewServer(
             const located = await guideStore.locateEnvelope(jobId);
             const record = located?.envelope.share;
             if (!located || !record) return Response.json({ error: "No share link for this guide" }, { status: 404 });
+            const rejectRedirects = managedStatus.failed || config === null || isGuideShareStrictSelfHost(config, process.env, managedStatus);
             try {
-              await unshareGuide(record.id, record.deleteToken, { serviceUrl: record.serviceUrl });
+              await unshareGuide(record.id, record.deleteToken, { serviceUrl: record.serviceUrl, rejectRedirects });
             } catch (e) {
               // Already gone on the host (expired or removed elsewhere): the
               // link is dead either way, so forget it here too.

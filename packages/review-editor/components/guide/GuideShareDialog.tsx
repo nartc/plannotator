@@ -37,6 +37,8 @@ interface GuideShareDialogProps {
   bytes: number;
   /** Base URL of the share service, from `/share-info`. */
   serviceUrl: string;
+  /** True in strict self-host mode: hides unencrypted link preview toggle. */
+  encryptedOnly?: boolean;
   /** Link the server already remembers for this guide, if any. */
   existing: GuideShareExisting | null;
   /** Result of a Create earlier in this guide view; owned by the caller so it outlives close/reopen. */
@@ -140,6 +142,7 @@ export const GuideShareDialog: React.FC<GuideShareDialogProps> = ({
   jobId,
   bytes,
   serviceUrl,
+  encryptedOnly = false,
   existing,
   created,
   onCreated,
@@ -167,10 +170,11 @@ export const GuideShareDialog: React.FC<GuideShareDialogProps> = ({
     setBusy('create');
     setError(null);
     try {
+      const allowPublic = !encryptedOnly && publicPreview;
       const res = await fetch(`/api/guide/${encoded}/share`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(publicPreview ? { public: true } : {}),
+        body: JSON.stringify(allowPublic ? { public: true } : {}),
       });
       if (!res.ok) {
         setError(await readServerError(res));
@@ -282,19 +286,21 @@ export const GuideShareDialog: React.FC<GuideShareDialogProps> = ({
                   code. The key is in the link, after the #, and is not sent to the server.
                 </p>
               </div>
-              <label className="flex cursor-pointer select-none items-start gap-2 text-sm text-muted-foreground">
-                <input
-                  type="checkbox"
-                  checked={publicPreview}
-                  onChange={(e) => setPublicPreview(e.target.checked)}
-                  className="mt-0.5 rounded border-border"
-                  data-testid="guide-share-public"
-                />
-                <span>
-                  Allow link previews
-                  <span className="block text-xs text-muted-foreground/80">Stores the guide unencrypted so chat apps can show its title.</span>
-                </span>
-              </label>
+              {!encryptedOnly && (
+                <label className="flex cursor-pointer select-none items-start gap-2 text-sm text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    checked={publicPreview}
+                    onChange={(e) => setPublicPreview(e.target.checked)}
+                    className="mt-0.5 rounded border-border"
+                    data-testid="guide-share-public"
+                  />
+                  <span>
+                    Allow link previews
+                    <span className="block text-xs text-muted-foreground/80">Stores the guide unencrypted so chat apps can show its title.</span>
+                  </span>
+                </label>
+              )}
             </div>
           )}
 

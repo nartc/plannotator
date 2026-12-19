@@ -37,6 +37,12 @@ export interface ShareGuideOptions {
   /** Lifetime in seconds; absent = the link never expires. */
   readonly ttlSeconds?: number;
   readonly viewer: GuideShareViewer;
+  /** Optional Bearer token sent on `POST /api/g` for authenticated self-hosts. */
+  readonly uploadToken?: string;
+  /** Reject HTTP redirects instead of following them (prevents token/body leakage). */
+  readonly rejectRedirects?: boolean;
+  /** Verify the returned `url` stays on `serviceUrl`'s origin with `/g/<22-char-id>`. */
+  readonly validateResponseOrigin?: boolean;
   /** Injected for tests; defaults to the global fetch. */
   readonly fetch?: typeof fetch;
 }
@@ -96,6 +102,9 @@ async function describeHttpError(res: Response, verb: string): Promise<GuideShar
  * `DELETE /api/guides/:id` awaits the unshare before the local delete.
  */
 export const GUIDE_SHARE_REQUEST_TIMEOUT_MS = 60_000;
+export const GUIDE_VIEWER_PIN_TIMEOUT_MS = 15_000;
+
+const SHARED_GUIDE_PATH_PATTERN = /^\/g\/[A-Za-z0-9_-]{22}$/;
 
 async function callService(
   doFetch: typeof fetch,
@@ -103,13 +112,59 @@ async function callService(
   path: string,
   init: RequestInit,
   verb: string,
+  rejectRedirects = false,
 ): Promise<Response> {
   const target = `${serviceUrl}${path}`;
   try {
-    return await doFetch(target, { ...init, signal: init.signal ?? AbortSignal.timeout(GUIDE_SHARE_REQUEST_TIMEOUT_MS) });
+    const res = await doFetch(target, {
+      ...init,
+      ...(rejectRedirects ? { redirect: "error" as const } : {}),
+      signal: init.signal ?? AbortSignal.timeout(GUIDE_SHARE_REQUEST_TIMEOUT_MS),
+    });
+    if (rejectRedirects && res.status >= 300 && res.status < 400) {
+      throw new GuideShareError(`Could not ${verb} the guide: share service returned unexpected redirect (HTTP ${res.status})`, res.status);
+    }
+    return res;
   } catch (e) {
+    if (e instanceof GuideShareError) throw e;
     const reason = e instanceof Error ? (e.name === "TimeoutError" ? `no response within ${GUIDE_SHARE_REQUEST_TIMEOUT_MS / 1000}s` : e.message) : String(e);
     throw new GuideShareError(`Guide share service unreachable at ${serviceUrl} (${reason})`);
+  }
+}
+
+/**
+ * Pre-flight verify that the pinned viewer entry JS and CSS are already
+ * published under `<serviceOrigin>/v1/` before uploading a guide. Uses
+ * `redirect: "manual"` and requires exact HTTP 200 so a missing asset or
+ * redirect fails before any upload occurs.
+ */
+export async function verifyGuideViewerPin(
+  serviceOrigin: string,
+  viewer: GuideShareViewer,
+  doFetch: typeof fetch = fetch,
+): Promise<void> {
+  const base = serviceOrigin.replace(/\/+$/, "");
+  for (const rel of [viewer.js, viewer.css]) {
+    const assetUrl = `${base}/v1/${rel}`;
+    let res: Response;
+    try {
+      res = await doFetch(assetUrl, {
+        method: "HEAD",
+        redirect: "manual",
+        signal: AbortSignal.timeout(GUIDE_VIEWER_PIN_TIMEOUT_MS),
+      });
+    } catch (e) {
+      const reason = e instanceof Error ? (e.name === "TimeoutError" ? `no response within ${GUIDE_VIEWER_PIN_TIMEOUT_MS / 1000}s` : e.message) : String(e);
+      throw new GuideShareError(
+        `Viewer asset pre-flight check failed for ${assetUrl} (${reason}). Publish the current viewer pin first: bun run build:viewer-pin && bun run --cwd apps/guides-show deploy:viewer -- --bucket "$GUIDES_VIEWER_BUCKET"`,
+      );
+    }
+    if (res.status !== 200) {
+      throw new GuideShareError(
+        `Viewer asset ${assetUrl} returned HTTP ${res.status} (expected 200). Publish the current viewer pin before sharing: bun run build:viewer-pin && bun run --cwd apps/guides-show deploy:viewer -- --bucket "$GUIDES_VIEWER_BUCKET"`,
+        res.status,
+      );
+    }
   }
 }
 
@@ -141,12 +196,17 @@ export async function shareGuide(snapshot: GuideSnapshot, opts: ShareGuideOption
     viewer: opts.viewer,
     ...(opts.ttlSeconds !== undefined ? { ttlSeconds: opts.ttlSeconds } : {}),
   };
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(opts.uploadToken ? { Authorization: `Bearer ${opts.uploadToken}` } : {}),
+  };
   const res = await callService(
     doFetch,
     opts.serviceUrl,
     "/api/g",
-    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
+    { method: "POST", headers, body: JSON.stringify(body) },
     "share",
+    opts.rejectRedirects === true,
   );
   if (res.status !== 201 && res.status !== 200) throw await describeHttpError(res, "share");
   let created: Record<string, unknown>;
@@ -157,6 +217,22 @@ export async function shareGuide(snapshot: GuideSnapshot, opts: ShareGuideOption
   }
   if (typeof created.id !== "string" || typeof created.url !== "string" || typeof created.deleteToken !== "string") {
     throw new GuideShareError("Could not share the guide: the share service returned an incomplete response", res.status);
+  }
+  if (opts.validateResponseOrigin) {
+    let expectedOrigin: string;
+    let returnedUrl: URL;
+    try {
+      expectedOrigin = new URL(opts.serviceUrl).origin;
+      returnedUrl = new URL(created.url);
+    } catch {
+      throw new GuideShareError("Could not share the guide: the share service returned an invalid URL", res.status);
+    }
+    if (returnedUrl.origin !== expectedOrigin || !SHARED_GUIDE_PATH_PATTERN.test(returnedUrl.pathname)) {
+      throw new GuideShareError(
+        `Could not share the guide: share URL ${created.url} does not match expected origin ${expectedOrigin} and /g/<id> path`,
+        res.status,
+      );
+    }
   }
   const url = key ? `${created.url}#${GUIDE_SHARE_KEY_PARAM}=${key}` : created.url;
   return {
@@ -170,6 +246,7 @@ export async function shareGuide(snapshot: GuideSnapshot, opts: ShareGuideOption
 
 export interface UnshareGuideOptions {
   readonly serviceUrl: string;
+  readonly rejectRedirects?: boolean;
   readonly fetch?: typeof fetch;
 }
 
@@ -187,6 +264,7 @@ export async function unshareGuide(id: string, deleteToken: string, opts: Unshar
     `/api/g/${encodeURIComponent(id)}`,
     { method: "DELETE", headers: { Authorization: `Bearer ${deleteToken}` } },
     "remove",
+    opts.rejectRedirects === true,
   );
   if (res.status === 204 || res.status === 200) return;
   if (res.status === 404) throw new GuideShareError("No shared guide with that id (already removed or expired)", 404);

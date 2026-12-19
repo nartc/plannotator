@@ -1,17 +1,20 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { __setManagedSettingsPathForTest } from "@plannotator/shared/config";
 import { createGuideStoreSession, loadGuide, saveGuide, saveGuidePatch, type SavedGuideEnvelope } from "@plannotator/shared/guide-store";
 import { decompress } from "@plannotator/shared/compress";
 import { decrypt } from "@plannotator/shared/crypto";
 import { GUIDE_VIEWER_MANIFEST } from "@plannotator/shared/guide-viewer-manifest";
-import { GUIDE_SNAPSHOT_SCRIPT_ID, parseGuideSnapshot, parseGuideSnapshotJson } from "@plannotator/shared/guide-format";
-import { FIXTURE_V1_LOCAL, FIXTURE_V1_PR } from "@plannotator/shared/guide-format-fixtures";
+import { buildGuideSnapshot, GUIDE_SNAPSHOT_SCRIPT_ID, parseGuideSnapshot, parseGuideSnapshotJson } from "@plannotator/shared/guide-format";
+import { FIXTURE_PATCH_TS_JSON, FIXTURE_V1_LOCAL, FIXTURE_V1_PR } from "@plannotator/shared/guide-format-fixtures";
 import { parseReviewArgs } from "@plannotator/shared/review-args";
 import { assertReviewGuide } from "@plannotator/shared/review-guide-open";
 import { parseGuideShareTtl, runGuideCli } from "./guide-cli";
+import { findGuideShareReceipt, getGuideShareReceiptsPath } from "./guide-share-receipts";
 
 const PATCH = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new\n";
 const envelope = (overrides: Partial<SavedGuideEnvelope> = {}): SavedGuideEnvelope => ({
@@ -682,6 +685,185 @@ describe("plannotator guide", () => {
       const denied = await runGuideCli(["unshare", "abc", "--token", "t"], {}, workDir, { fetch: fakeService(() => new Response(null, { status: 401 })).fetch });
       expect(denied.code).toBe(1);
       expect(denied.stderr).toContain("token");
+    });
+
+    test("F35: unshare accepts 22-char base64url share IDs and --token values starting with -- while preserving usage errors", async () => {
+      const dashId = "--AbCdEfGhIjKlMnOpQrSt";
+      const dashToken = "--Tk0123456789abcdefgh";
+      const svc = fakeService(() => new Response(null, { status: 204 }));
+      const ok = await runGuideCli(["unshare", dashId, "--token", dashToken], {}, workDir, { fetch: svc.fetch });
+      expect(ok.code).toBe(0);
+      expect(svc.calls[0].url).toBe(`https://guides.show/api/g/${dashId}`);
+      expect(svc.calls[0].headers.authorization).toBe(`Bearer ${dashToken}`);
+
+      const okEq = await runGuideCli(["unshare", `--token=${dashToken}`, "--", dashId], {}, workDir, { fetch: svc.fetch });
+      expect(okEq.code).toBe(0);
+
+      // Invalid short --flag in id position and missing --token value still exit 2.
+      expect((await runGuideCli(["unshare", "--bogus", "--token", "t"], {}, workDir, { fetch: svc.fetch })).code).toBe(2);
+      expect((await runGuideCli(["unshare", "abc", "--token"], {}, workDir, { fetch: svc.fetch })).code).toBe(2);
+    });
+
+    test("strict self-host CLI fails closed on broken config/managed settings, enforces preflight viewer pin HEAD, forbids --public, and never falls back to guides.show", async () => {
+      seedExportable();
+      const SELF = "https://guides.nartchome.workers.dev";
+      const TOKEN = "selfhost-tok-abc";
+      const calls: Array<{ url: string; method: string; headers: Record<string, string> }> = [];
+      const selfFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const headers: Record<string, string> = {};
+        new Headers(init?.headers).forEach((v, k) => { headers[k.toLowerCase()] = v; });
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        calls.push({ url, method, headers });
+        if (method === "HEAD" && url.startsWith(`${SELF}/v1/`)) return new Response(null, { status: 200 });
+        if (method === "POST") return Response.json({ id: "SelfId0123456789abcdef", url: `${SELF}/g/SelfId0123456789abcdef`, deleteToken: "del-1" }, { status: 201 });
+        return new Response(null, { status: 204 });
+      }) as unknown as typeof fetch;
+
+      // Malformed config.json fails closed with zero requests.
+      writeFileSync(join(dataDir, "config.json"), "{broken");
+      const badCfg = await runGuideCli(["share", "--id", "1000-exportable"], {}, workDir, { fetch: selfFetch });
+      expect(badCfg.code).toBe(1);
+      expect(calls.length).toBe(0);
+      expect((await runGuideCli(["export", "--id", "1000-exportable", "--out", "-"], {}, workDir)).code).toBe(1);
+      expect((await runGuideCli(["unshare", "UnrecordedId0123456789", "--token", "t"], {}, workDir, { fetch: selfFetch })).code).toBe(1);
+      expect(calls.length).toBe(0);
+
+      // Broken managed settings fails closed with zero requests.
+      writeFileSync(join(dataDir, "config.json"), JSON.stringify({ guideShareStrictSelfHost: true, guideShareUrl: SELF, guideShareTokens: { [SELF]: TOKEN } }));
+      const badManagedPath = join(workDir, "bad-managed.json");
+      writeFileSync(badManagedPath, "{bad");
+      const prevManaged = __setManagedSettingsPathForTest(badManagedPath);
+      try {
+        expect((await runGuideCli(["share", "--id", "1000-exportable"], {}, workDir, { fetch: selfFetch })).code).toBe(1);
+        expect(calls.length).toBe(0);
+      } finally {
+        __setManagedSettingsPathForTest(prevManaged);
+      }
+
+      // Strict mode forbids --public.
+      const pub = await runGuideCli(["share", "--id", "1000-exportable", "--public"], {}, workDir, { fetch: selfFetch });
+      expect(pub.code).toBe(1);
+      expect(pub.stderr).toContain("--public");
+      expect(calls.length).toBe(0);
+
+      // Strict pre-flight HEAD 404 aborts before POST /api/g.
+      const missingPinFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        calls.push({ url: String(input), method: init?.method ?? "GET", headers: {} });
+        return new Response(null, { status: 404 });
+      }) as unknown as typeof fetch;
+      const missingPin = await runGuideCli(["share", "--id", "1000-exportable"], {}, workDir, { fetch: missingPinFetch });
+      expect(missingPin.code).toBe(1);
+      expect(calls.every((c) => c.method === "HEAD")).toBe(true);
+      calls.length = 0;
+
+      // Strict share succeeds with preflight HEAD + Bearer token.
+      const shared = await runGuideCli(["share", "--id", "1000-exportable"], {}, workDir, { fetch: selfFetch });
+      expect(shared.code).toBe(0);
+      expect(calls.map((c) => c.method)).toEqual(["HEAD", "HEAD", "POST"]);
+      expect(calls[2].headers.authorization).toBe(`Bearer ${TOKEN}`);
+
+      // Strict standalone export derives self-host /v1/ and rejects upstream viewer override.
+      const exported = await runGuideCli(["export", "--id", "1000-exportable", "--out", "-"], {}, workDir);
+      expect(exported.code).toBe(0);
+      expect(exported.stdout).toContain(`${SELF}/v1/`);
+      const badOverride = await runGuideCli(["export", "--id", "1000-exportable", "--out", "-", "--viewer-url", "https://guides.show/v1/"], {}, workDir);
+      expect(badOverride.code).toBe(1);
+
+      // Strict unrecorded unshare rejects redirects and refuses missing host with zero requests.
+      writeFileSync(join(dataDir, "config.json"), JSON.stringify({ guideShareStrictSelfHost: true }));
+      calls.length = 0;
+      const noHost = await runGuideCli(["unshare", "UnrecordedId0123456789", "--token", "t"], {}, workDir, { fetch: selfFetch });
+      expect(noHost.code).toBe(1);
+      expect(calls.length).toBe(0);
+    });
+
+    test("share --inbox-message verifies SHA-256, strips customInstructions, attaches v6 threadNotes, writes 0600 receipt, and unshares via receipt", async () => {
+      const SELF = "https://guides.nartchome.workers.dev";
+      const TOKEN = "inbox-selfhost-tok";
+      writeFileSync(join(dataDir, "config.json"), JSON.stringify({ guideShareUrl: SELF, guideShareTokens: { [SELF]: TOKEN } }));
+
+      const { reviewed: _r, ...baseGuide } = FIXTURE_V1_LOCAL.guide;
+      const snap = buildGuideSnapshot({
+        guide: {
+          ...baseGuide,
+          sections: [
+            { ...baseGuide.sections[0]!, diffs: [{ ...baseGuide.sections[0]!.diffs[0]!, notes: [{ lineStart: 2, lineEnd: 4, text: "Author note." }] }] },
+            baseGuide.sections[1]!,
+          ],
+        },
+        reviewed: [false, false],
+        review: { rawPatch: FIXTURE_PATCH_TS_JSON, gitRef: "main..HEAD", source: FIXTURE_V1_LOCAL.source, customInstructions: "SECRET PERSONAL RULE" },
+        exportedAt: FIXTURE_V1_LOCAL.exportedAt,
+      });
+      const rawSnap = JSON.stringify(snap);
+      const sha = createHash("sha256").update(rawSnap, "utf8").digest("hex");
+
+      const inboxFetch = async (path: string): Promise<Response> => {
+        if (path === "/api/inbox/messages/msg_r1/guide") {
+          return new Response(
+            `{"message_id":"msg_r1","thread_id":"th_1","guide":{"sha256":${JSON.stringify(sha)}},"code_review":true,"snapshot":${rawSnap}}`,
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (path === "/api/inbox/threads/th_1") {
+          return Response.json({
+            thread: {
+              id: "th_1",
+              messages: [
+                { id: "msg_r1", created_at: "2026-12-19T00:00:00Z", author: { kind: "agent", name: "Claude Code" }, guide: { review: true, sha256: sha } },
+                { id: "msg_q1", created_at: "2026-12-19T00:01:00Z", author: { kind: "person" }, body: "Private human question?" },
+                { id: "msg_a1", created_at: "2026-12-19T00:02:00Z", reply_to: "msg_q1", author: { kind: "agent", name: "Claude Code" }, body: ":::note src/auth.ts#L2-L4\nAgent thread explanation.\n:::" },
+              ],
+            },
+          });
+        }
+        return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+      };
+
+      const uploadedBodies: Array<{ mode: string; data: string }> = [];
+      const shareFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (method === "HEAD" && url.startsWith(`${SELF}/v1/`)) return new Response(null, { status: 200 });
+        if (method === "POST" && url === `${SELF}/api/g`) {
+          uploadedBodies.push(JSON.parse(String(init?.body)));
+          return Response.json({ id: "InboxShr0123456789abcd", url: `${SELF}/g/InboxShr0123456789abcd`, deleteToken: "--DelTok0123456789abcd" }, { status: 201 });
+        }
+        if (method === "DELETE" && url === `${SELF}/api/g/InboxShr0123456789abcd`) {
+          return new Response(null, { status: 204 });
+        }
+        return new Response(null, { status: 404 });
+      }) as unknown as typeof fetch;
+
+      // Contradictory --thread fails with zero uploads.
+      const badThread = await runGuideCli(["share", "--inbox-message", "msg_r1", "--thread", "th_wrong"], {}, workDir, { fetch: shareFetch, inboxFetch });
+      expect(badThread.code).toBe(1);
+      expect(uploadedBodies.length).toBe(0);
+
+      // Valid inbox share produces encrypted v6 snapshot without customInstructions or asked/at/message.
+      const res = await runGuideCli(["share", "--inbox-message", "msg_r1", "--json"], {}, workDir, { fetch: shareFetch, inboxFetch, now: "2026-12-19T02:00:00Z" });
+      expect(res.code).toBe(0);
+      expect(uploadedBodies.length).toBe(1);
+      const outJson = JSON.parse(res.stdout!) as { id: string; url: string; deleteToken: string };
+      const key = new URLSearchParams(new URL(outJson.url).hash.slice(1)).get("key")!;
+      const decrypted = parseGuideSnapshot(await decompress(await decrypt(uploadedBodies[0]!.data, key)));
+      expect(decrypted.ok).toBe(true);
+      if (!decrypted.ok) return;
+      expect(decrypted.value.version).toBe(6);
+      expect(decrypted.value.generator?.customInstructions).toBeUndefined();
+      expect(decrypted.value.threadNotes).toEqual([
+        { file: "src/auth.ts", side: "new", lineStart: 2, lineEnd: 4, text: "Agent thread explanation.", agent: "Claude Code" },
+      ]);
+
+      // Receipt stored at 0600 and used by unshare (even with --token starting with --!).
+      const receipt = findGuideShareReceipt(outJson.id);
+      expect(receipt).toMatchObject({ id: outJson.id, serviceUrl: SELF, messageId: "msg_r1" });
+      expect(statSync(getGuideShareReceiptsPath()).mode & 0o777).toBe(0o600);
+
+      const removed = await runGuideCli(["unshare", outJson.id, "--token", outJson.deleteToken], {}, workDir, { fetch: shareFetch });
+      expect(removed.code).toBe(0);
+      expect(findGuideShareReceipt(outJson.id)).toBeNull();
     });
   });
 });

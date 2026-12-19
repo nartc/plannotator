@@ -16,6 +16,7 @@ interface ExportInfo {
 interface ShareInfo {
   enabled: boolean;
   serviceUrl: string;
+  encryptedOnly?: boolean;
   existing: GuideShareExisting | null;
 }
 
@@ -35,7 +36,12 @@ function parseShareInfo(input: unknown): ShareInfo | null {
     const e = r.existing as Record<string, unknown>;
     if (typeof e.url === 'string' && typeof e.createdAt === 'string') existing = { url: e.url, createdAt: e.createdAt };
   }
-  return { enabled: r.enabled, serviceUrl: r.serviceUrl, existing };
+  return {
+    enabled: r.enabled,
+    serviceUrl: r.serviceUrl,
+    ...(r.encryptedOnly === true ? { encryptedOnly: true } : {}),
+    existing,
+  };
 }
 
 const HEADER_CONTROL_CLASS =
@@ -156,6 +162,7 @@ export function GuideShareHost({ jobId, exportInfo }: { jobId: string; exportInf
       jobId={jobId}
       bytes={info.bytes}
       serviceUrl={share.serviceUrl}
+      encryptedOnly={share.encryptedOnly === true}
       existing={share.existing}
       created={created}
       onCreated={(next) => {

@@ -4,7 +4,7 @@ import { decrypt } from "@plannotator/shared/crypto";
 import { parseGuideSnapshot } from "@plannotator/shared/guide-format";
 import { FIXTURE_V1_PR } from "@plannotator/shared/guide-format-fixtures";
 import { GUIDE_VIEWER_MANIFEST } from "@plannotator/shared/guide-viewer-manifest";
-import { GuideShareError, shareGuide, unshareGuide } from "./guide-share";
+import { GuideShareError, shareGuide, unshareGuide, verifyGuideViewerPin } from "./guide-share";
 
 const SERVICE = "https://guides.example.test";
 
@@ -124,5 +124,83 @@ describe("unshareGuide", () => {
     expect(svc.calls[0].method).toBe("DELETE");
     expect(svc.calls[0].url).toBe(`${SERVICE}/api/g/AbCdEfGhIjKlMnOpQrStUv`);
     expect(svc.calls[0].headers.authorization).toBe("Bearer tok-1");
+  });
+
+  test("rejects redirects on DELETE when rejectRedirects is true", async () => {
+    const svc = fakeService(() => new Response(null, { status: 302, headers: { Location: "https://evil.example/" } }));
+    const err = await unshareGuide("AbCdEfGhIjKlMnOpQrStUv", "tok-1", {
+      serviceUrl: SERVICE,
+      rejectRedirects: true,
+      fetch: svc.fetch,
+    }).catch((e) => e);
+    expect(err).toBeInstanceOf(GuideShareError);
+    expect(err.status).toBe(302);
+  });
+});
+
+describe("self-host upload auth, redirect & origin guards, and viewer pin preflight", () => {
+  test("sends Bearer uploadToken and validates response origin/path when requested", async () => {
+    const svc = fakeService(() => created());
+    const res = await shareGuide(FIXTURE_V1_PR, {
+      serviceUrl: SERVICE,
+      mode: "encrypted",
+      viewer: GUIDE_VIEWER_MANIFEST,
+      uploadToken: "my-upload-token",
+      rejectRedirects: true,
+      validateResponseOrigin: true,
+      fetch: svc.fetch,
+    });
+    expect(svc.calls[0].headers.authorization).toBe("Bearer my-upload-token");
+    expect(res.url.startsWith(`${SERVICE}/g/AbCdEfGhIjKlMnOpQrStUv#key=`)).toBe(true);
+
+    // Mismatched response origin is rejected.
+    const badOrigin = await shareGuide(FIXTURE_V1_PR, {
+      serviceUrl: SERVICE,
+      mode: "encrypted",
+      viewer: GUIDE_VIEWER_MANIFEST,
+      validateResponseOrigin: true,
+      fetch: fakeService(() => created({ url: "https://evil.example/g/AbCdEfGhIjKlMnOpQrStUv" })).fetch,
+    }).catch((e) => e);
+    expect(badOrigin).toBeInstanceOf(GuideShareError);
+
+    // Redirect on POST is rejected when rejectRedirects is true.
+    const redirected = await shareGuide(FIXTURE_V1_PR, {
+      serviceUrl: SERVICE,
+      mode: "encrypted",
+      viewer: GUIDE_VIEWER_MANIFEST,
+      rejectRedirects: true,
+      fetch: fakeService(() => new Response(null, { status: 307, headers: { Location: "https://evil.example/api/g" } })).fetch,
+    }).catch((e) => e);
+    expect(redirected).toBeInstanceOf(GuideShareError);
+    expect(redirected.status).toBe(307);
+  });
+
+  test("verifyGuideViewerPin requires exact 200 on both viewer js and css with redirect manual", async () => {
+    const seen: Array<{ url: string; method?: string; redirect?: RequestRedirect }> = [];
+    const okFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      seen.push({ url: String(input), method: init?.method, redirect: init?.redirect });
+      return new Response(null, { status: 200 });
+    }) as unknown as typeof fetch;
+    await verifyGuideViewerPin(SERVICE, GUIDE_VIEWER_MANIFEST, okFetch);
+    expect(seen).toEqual([
+      { url: `${SERVICE}/v1/${GUIDE_VIEWER_MANIFEST.js}`, method: "HEAD", redirect: "manual" },
+      { url: `${SERVICE}/v1/${GUIDE_VIEWER_MANIFEST.css}`, method: "HEAD", redirect: "manual" },
+    ]);
+
+    const redirectErr = await verifyGuideViewerPin(
+      SERVICE,
+      GUIDE_VIEWER_MANIFEST,
+      (async () => new Response(null, { status: 302 })) as unknown as typeof fetch,
+    ).catch((e) => e);
+    expect(redirectErr).toBeInstanceOf(GuideShareError);
+    expect(redirectErr.status).toBe(302);
+
+    const missingErr = await verifyGuideViewerPin(
+      SERVICE,
+      GUIDE_VIEWER_MANIFEST,
+      (async () => new Response(null, { status: 404 })) as unknown as typeof fetch,
+    ).catch((e) => e);
+    expect(missingErr).toBeInstanceOf(GuideShareError);
+    expect(missingErr.status).toBe(404);
   });
 });

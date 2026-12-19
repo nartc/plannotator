@@ -69,7 +69,7 @@ describe("parseGuideSnapshot rejects what it must", () => {
     ["unknown top-level field", (s) => (s.annotations = []), "$"],
     ["unknown guide field", (s) => (s.guide.saved = true), "$.guide"],
     ["unknown section field", (s) => (s.guide.sections[0].order = 1), "$.guide.sections[0]"],
-    ["unknown version", (s) => (s.version = 6), "$.version"],
+    ["unknown version", (s) => (s.version = 7), "$.version"],
     // Version 1 has no overview: a v1 reader never sees one.
     ["overview on a version-1 snapshot", (s) => (s.guide.overview = { text: "x" }), "$.guide"],
     ["empty overview text", (s) => { s.version = 2; s.guide.overview = { text: "  " }; }, "$.guide.overview.text"],
@@ -451,4 +451,85 @@ describe("format version 5: a chapter's diagram", () => {
       if (!parsed.ok) expect(parsed.error.path.startsWith("$.guide.sections[0].diagram")).toBe(true);
     });
   }
+});
+
+describe("format version 6: threadNotes", () => {
+  const { reviewed: _reviewed, ...base } = FIXTURE_V1_LOCAL.guide;
+  const pieces = {
+    reviewed: FIXTURE_V1_LOCAL.guide.reviewed,
+    review: { ...FIXTURE_V1_LOCAL.review, source: FIXTURE_V1_LOCAL.source },
+    generator: FIXTURE_V1_LOCAL.generator,
+    exportedAt: FIXTURE_V1_LOCAL.exportedAt,
+  };
+  const threadNote = {
+    file: "src/auth.ts",
+    side: "new" as const,
+    lineStart: 2,
+    lineEnd: 4,
+    text: "Moved from round 1 after token refactor.",
+    agent: "Claude Code",
+    stale: { round: 1, lines: [1, 3] as [number, number] },
+  };
+
+  test("emits version 6 only when threadNotes is non-empty and retains chapter diagrams + diff notes + overview", () => {
+    const overview = { text: "Auth hardening." };
+    const diagram = { kind: "mermaid" as const, source: "flowchart LR\n  A --> B" };
+    const diffNote = { lineStart: 2, lineEnd: 4, text: "Guard added here." };
+    const guide = {
+      ...base,
+      overview,
+      sections: [
+        { ...base.sections[0]!, diagram, diffs: [{ ...base.sections[0]!.diffs[0]!, notes: [diffNote] }] },
+        base.sections[1]!,
+      ],
+    };
+    const built = buildGuideSnapshot({ ...pieces, guide, threadNotes: [threadNote] });
+    expect(built.version).toBe(6);
+    expect(built.threadNotes).toEqual([threadNote]);
+    expect(built.guide.sections[0]!.diagram).toEqual(diagram);
+    expect(built.guide.sections[0]!.diffs[0]!.notes).toEqual([diffNote]);
+
+    const parsed = parseGuideSnapshot(JSON.parse(JSON.stringify(built)));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.value.version).toBe(6);
+    expect(parsed.value.threadNotes).toEqual([threadNote]);
+    expect(parsed.value.guide.sections[0]!.diagram).toEqual(diagram);
+    expect(parsed.value.guide.sections[0]!.diffs[0]!.notes).toEqual([diffNote]);
+
+    // Empty threadNotes keeps v5 (or v1) byte-for-byte with no threadNotes key.
+    const without = buildGuideSnapshot({ ...pieces, guide: base, threadNotes: [] });
+    expect(without.version).toBe(1);
+    expect("threadNotes" in without).toBe(false);
+    expect(JSON.stringify(without)).toBe(JSON.stringify(FIXTURE_V1_LOCAL));
+  });
+
+  test("rejects threadNotes on versions 1 through 5", () => {
+    const doc = JSON.parse(JSON.stringify(buildGuideSnapshot({ ...pieces, guide: base, threadNotes: [threadNote] })));
+    for (const version of [1, 2, 3, 4, 5]) {
+      const parsed = parseGuideSnapshot({ ...doc, version });
+      expect(parsed.ok).toBe(false);
+      if (!parsed.ok) expect(parsed.error.path).toBe("$");
+    }
+  });
+
+  test("rejects private or malformed threadNotes fields (asked, at, message, bad ranges)", () => {
+    const baseDoc = () => JSON.parse(JSON.stringify(buildGuideSnapshot({ ...pieces, guide: base, threadNotes: [threadNote] })));
+    for (const bad of [
+      { ...threadNote, asked: "private question" },
+      { ...threadNote, at: "2026-12-19T00:00:00Z" },
+      { ...threadNote, message: "msg_123" },
+      { ...threadNote, side: "both" },
+      { ...threadNote, lineStart: 5, lineEnd: 2 },
+      { ...threadNote, text: "   " },
+      { ...threadNote, agent: "" },
+      { ...threadNote, stale: { round: 0, lines: [1, 2] } },
+    ]) {
+      const doc = baseDoc();
+      doc.threadNotes = [bad];
+      const parsed = parseGuideSnapshot(doc);
+      expect(parsed.ok).toBe(false);
+      if (!parsed.ok) expect(parsed.error.path).toBe("$.threadNotes");
+    }
+  });
 });
