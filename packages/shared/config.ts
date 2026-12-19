@@ -20,6 +20,7 @@ import {
   fsyncSync,
   utimesSync,
   statSync,
+  lstatSync,
   unlinkSync,
   renameSync,
   realpathSync,
@@ -1663,11 +1664,19 @@ function validateGuidePolicyConfig(config: PlannotatorConfig): string | null {
   return null;
 }
 
+function isDanglingSymlink(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Fail-closed config reader for Guided Review share/export/unshare policy.
  * Unlike `loadConfigOrNull()` (which treats a blank file as `{}` for saves),
- * this distinguishes a genuinely absent file (`ENOENT`) from an existing blank
- * or truncated file, and validates guide-policy field types.
+ * this distinguishes a genuinely absent file (`ENOENT`) from an existing blank,
+ * truncated, or broken-symlink file, and validates guide-policy field types.
  */
 export function loadConfigForGuidePolicy(): { ok: true; config: PlannotatorConfig } | { ok: false; reason: string } {
   const configPath = getConfigPath();
@@ -1676,8 +1685,11 @@ export function loadConfigForGuidePolicy(): { ok: true; config: PlannotatorConfi
     raw = readFileSync(configPath, "utf-8").replace(/^\uFEFF/, "");
   } catch (e) {
     const code = (e as NodeJS.ErrnoException)?.code;
-    if (code === "ENOENT") return { ok: true, config: withMachineState({}, readState().state) };
-    return { ok: false, reason: `config.json could not be read (${code ?? String(e)})` };
+    if (code === "ENOENT" && !isDanglingSymlink(configPath)) {
+      return { ok: true, config: withMachineState({}, readState().state) };
+    }
+    const reason = code === "ENOENT" ? "broken symlink" : (code ?? String(e));
+    return { ok: false, reason: `config.json could not be read (${reason})` };
   }
   if (raw.trim() === "") {
     return { ok: false, reason: "config.json is empty" };
@@ -3608,8 +3620,8 @@ export function readManagedSettingsWithStatus(
       Object.assign(combined, settings);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === "ENOENT" || code === "ENOTDIR") continue;
-      const reason = code ?? String(err);
+      if ((code === "ENOENT" || code === "ENOTDIR") && !isDanglingSymlink(path)) continue;
+      const reason = code === "ENOENT" || code === "ENOTDIR" ? "broken symlink" : (code ?? String(err));
       markFailed(`could not read managed settings ${path} (${reason})`);
       if (platform === "win32") {
         Object.assign(combined, { share: "disabled", telemetry: false, jina: false, offline: true } satisfies ManagedSettings);

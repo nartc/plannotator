@@ -2571,4 +2571,20 @@ describe("strict self-host guide sharing & viewer resolution", () => {
     });
     expect(status.failed).toBe(true);
   });
+
+  test("dangling symlinks for config.json and managed-settings.json fail closed instead of falling back to absent", () => {
+    const missingTarget = join(tempDir, "does-not-exist.json");
+    const configLink = join(tempDir, "config.json");
+    symlinkSync(missingTarget, configLink);
+    const cfgRes = loadConfigForGuidePolicy();
+    expect(cfgRes.ok).toBe(false);
+    if (!cfgRes.ok) expect(cfgRes.reason).toContain("broken symlink");
+
+    const managedLink = join(tempDir, "managed-settings.json");
+    symlinkSync(missingTarget, managedLink);
+    const managedStatus = readManagedSettingsWithStatus([managedLink], "darwin");
+    expect(managedStatus.failed).toBe(true);
+    expect(managedStatus.reason).toContain("broken symlink");
+    expect(resolveGuideShareTarget({}, {}, { requireSelfHost: false, managedStatus }).ok).toBe(false);
+  });
 });
