@@ -12,6 +12,9 @@
 import { parseDiffToFiles } from "./diff-files";
 import type { CodeGuideOutput, GuideDiffRef, GuideOverview, GuideOverviewDiagram, GuideOverviewDiagramKind, GuideSection } from "./guide";
 import { readGuideDiffNotes, type GuideDiffNote } from "./guide-notes";
+import { readSharedThreadNotes, type SharedThreadNote } from "./guide-thread-notes";
+
+export type { SharedThreadNote, SharedThreadNoteStale } from "./guide-thread-notes";
 
 /** Discriminator for a portable guided-review snapshot. */
 export const GUIDE_SNAPSHOT_KIND = "plannotator-guided-review" as const;
@@ -58,6 +61,15 @@ export const GUIDE_SNAPSHOT_NOTES_VERSION = 4 as const;
  */
 export const GUIDE_SNAPSHOT_CHAPTER_DIAGRAM_VERSION = 5 as const;
 
+/**
+ * Format version 6 adds allowlisted Inbox thread `:::note` blocks as top-level
+ * `threadNotes` (export-only: never accepted on `submit_guide` ingestion). A
+ * snapshot carries version 6 only when `threadNotes` is non-empty, retaining
+ * everything version 5 allows (overview, notes, chapter diagrams). Versions
+ * 1 to 5 strictly refuse top-level `threadNotes`.
+ */
+export const GUIDE_SNAPSHOT_THREAD_NOTES_VERSION = 6 as const;
+
 /** Every snapshot version the current parser reads. */
 export const GUIDE_SNAPSHOT_VERSIONS = [
   GUIDE_SNAPSHOT_VERSION,
@@ -65,6 +77,7 @@ export const GUIDE_SNAPSHOT_VERSIONS = [
   GUIDE_SNAPSHOT_DRAWN_VERSION,
   GUIDE_SNAPSHOT_NOTES_VERSION,
   GUIDE_SNAPSHOT_CHAPTER_DIAGRAM_VERSION,
+  GUIDE_SNAPSHOT_THREAD_NOTES_VERSION,
 ] as const;
 
 /** The drawn-picture keys of an overview diagram (format version 3). */
@@ -154,6 +167,8 @@ export interface GuideSnapshot {
   readonly source: GuideSnapshotSource;
   readonly generator?: GuideSnapshotGenerator;
   readonly theme?: GuideSnapshotTheme;
+  /** Allowlisted agent `:::note` blocks from an Inbox thread (format version 6 only). */
+  readonly threadNotes?: readonly SharedThreadNote[];
 }
 
 /** A version-1 snapshot: no overview. */
@@ -166,14 +181,32 @@ export type GuideSnapshotV3 = GuideSnapshot & { readonly version: typeof GUIDE_S
 export type GuideSnapshotV4 = GuideSnapshot & { readonly version: typeof GUIDE_SNAPSHOT_NOTES_VERSION };
 /** A version-5 snapshot: some chapter carries a diagram. */
 export type GuideSnapshotV5 = GuideSnapshot & { readonly version: typeof GUIDE_SNAPSHOT_CHAPTER_DIAGRAM_VERSION };
+/** A version-6 snapshot: carries allowlisted thread `:::note` blocks alongside v5 features. */
+export type GuideSnapshotV6 = GuideSnapshot & { readonly version: typeof GUIDE_SNAPSHOT_THREAD_NOTES_VERSION };
 
 /** Whether a version keeps notes on lines (4 and up). */
 function versionHasNotes(version: GuideSnapshotVersion): boolean {
-  return version === GUIDE_SNAPSHOT_NOTES_VERSION || version === GUIDE_SNAPSHOT_CHAPTER_DIAGRAM_VERSION;
+  return (
+    version === GUIDE_SNAPSHOT_NOTES_VERSION ||
+    version === GUIDE_SNAPSHOT_CHAPTER_DIAGRAM_VERSION ||
+    version === GUIDE_SNAPSHOT_THREAD_NOTES_VERSION
+  );
 }
 
-/** The version a guide is written as: 5 with a chapter diagram, else 4 with a note, else 3 with a drawn overview, 2 with an overview, else 1. */
-export function guideSnapshotVersionFor(guide: Pick<CodeGuideOutput, "overview" | "sections">): GuideSnapshotVersion {
+/** Whether a version keeps chapter diagrams (5 and up). */
+function versionHasChapterDiagrams(version: GuideSnapshotVersion): boolean {
+  return (
+    version === GUIDE_SNAPSHOT_CHAPTER_DIAGRAM_VERSION ||
+    version === GUIDE_SNAPSHOT_THREAD_NOTES_VERSION
+  );
+}
+
+/** The version a guide is written as: 6 with thread notes, else 5 with a chapter diagram, else 4 with a note, else 3 with a drawn overview, 2 with an overview, else 1. */
+export function guideSnapshotVersionFor(
+  guide: Pick<CodeGuideOutput, "overview" | "sections">,
+  threadNotes?: readonly SharedThreadNote[],
+): GuideSnapshotVersion {
+  if ((threadNotes?.length ?? 0) > 0) return GUIDE_SNAPSHOT_THREAD_NOTES_VERSION;
   if (guide.sections.some((section) => section.diagram !== undefined)) return GUIDE_SNAPSHOT_CHAPTER_DIAGRAM_VERSION;
   if (guide.sections.some((section) => section.diffs.some((ref) => (ref.notes?.length ?? 0) > 0))) return GUIDE_SNAPSHOT_NOTES_VERSION;
   if (!guide.overview) return GUIDE_SNAPSHOT_VERSION;
@@ -202,6 +235,8 @@ export interface BuildGuideSnapshotInput {
   readonly review: GuideLaunchReview;
   readonly generator?: GuideSnapshotGenerator;
   readonly theme?: GuideSnapshotTheme;
+  /** Optional allowlisted thread notes (emits format version 6 only when non-empty). */
+  readonly threadNotes?: readonly SharedThreadNote[];
   /** Injected for deterministic tests; defaults to now. */
   readonly exportedAt?: string;
 }
@@ -225,7 +260,8 @@ export function buildGuideSnapshot(input: BuildGuideSnapshotInput): GuideSnapsho
     Object.entries(generatorInput).filter(([, v]) => typeof v === "string" && v.length > 0),
   ) as GuideSnapshotGenerator;
   const overview = guide.overview ? copyOverview(guide.overview) : undefined;
-  const version = guideSnapshotVersionFor({ overview, sections: guide.sections });
+  const threadNotes = input.threadNotes && input.threadNotes.length > 0 ? input.threadNotes.map((n) => ({ ...n, ...(n.stale ? { stale: { round: n.stale.round, lines: [n.stale.lines[0], n.stale.lines[1]] as [number, number] } } : {}) })) : undefined;
+  const version = guideSnapshotVersionFor({ overview, sections: guide.sections }, threadNotes);
   return {
     kind: GUIDE_SNAPSHOT_KIND,
     version,
@@ -247,6 +283,7 @@ export function buildGuideSnapshot(input: BuildGuideSnapshotInput): GuideSnapsho
     source: input.review.source,
     ...(Object.keys(generator).length > 0 && { generator }),
     ...(input.theme?.palette && { theme: { palette: input.theme.palette } }),
+    ...(threadNotes && { threadNotes }),
   };
 }
 
@@ -259,7 +296,7 @@ function snapshotSections(sections: GuideSection[], version: GuideSnapshotVersio
   const kept = versionHasNotes(version) ? sections : withoutNotes(sections);
   if (!kept.some((section) => "diagram" in section)) return kept;
   return kept.map(({ diagram, ...section }) =>
-    version === GUIDE_SNAPSHOT_CHAPTER_DIAGRAM_VERSION && diagram ? { ...section, diagram: copyDiagram(diagram) } : section,
+    versionHasChapterDiagrams(version) && diagram ? { ...section, diagram: copyDiagram(diagram) } : section,
   );
 }
 
@@ -390,8 +427,8 @@ function parseDiffRef(input: unknown, path: string, version: GuideSnapshotVersio
 function parseSection(input: unknown, path: string, version: GuideSnapshotVersion): Parsed<GuideSection> {
   const object = asRecord(input, path);
   if (isFail(object)) return object;
-  // A chapter's diagram exists only in version 5: an older document stays as strict as every reader of its version.
-  const s = strict(object.value, version === GUIDE_SNAPSHOT_CHAPTER_DIAGRAM_VERSION ? ["title", "overview", "diffs", "diagram"] : ["title", "overview", "diffs"], path);
+  // A chapter's diagram exists from version 5: an older document stays as strict as every reader of its version.
+  const s = strict(object.value, versionHasChapterDiagrams(version) ? ["title", "overview", "diffs", "diagram"] : ["title", "overview", "diffs"], path);
   if (isFail(s)) return s;
   const title = str(s.value.title, `${path}.title`, { nonEmpty: true });
   if (isFail(title)) return title;
@@ -689,15 +726,16 @@ export interface GuideSnapshotParseOptions {
   readonly versions?: readonly GuideSnapshotVersion[];
 }
 
-/** Parse an unknown value into a snapshot (version 1 to 5). Never throws. */
+/** Parse an unknown value into a snapshot (version 1 to 6). Never throws. */
 export function parseGuideSnapshot(input: unknown, options: GuideSnapshotParseOptions = {}): GuideSnapshotParseResult {
   const object = asRecord(input, "$");
   if (isFail(object)) return object;
-  const s = strict(
-    object.value,
-    ["kind", "version", "exportedAt", "guide", "review", "source", "generator", "theme"],
-    "$",
-  );
+  const rawVersion = object.value.version;
+  const allowedTopLevel =
+    rawVersion === GUIDE_SNAPSHOT_THREAD_NOTES_VERSION
+      ? ["kind", "version", "exportedAt", "guide", "review", "source", "generator", "theme", "threadNotes"]
+      : ["kind", "version", "exportedAt", "guide", "review", "source", "generator", "theme"];
+  const s = strict(object.value, allowedTopLevel, "$");
   if (isFail(s)) return s;
   if (s.value.kind !== GUIDE_SNAPSHOT_KIND) return fail("$.kind", `Expected ${GUIDE_SNAPSHOT_KIND}`);
   const version = s.value.version;
@@ -717,6 +755,12 @@ export function parseGuideSnapshot(input: unknown, options: GuideSnapshotParseOp
   if (isFail(generator)) return generator;
   const theme = parseTheme(s.value.theme);
   if (isFail(theme)) return theme;
+  let threadNotes: SharedThreadNote[] | undefined;
+  if (s.value.threadNotes !== undefined) {
+    const read = readSharedThreadNotes(s.value.threadNotes, "$.threadNotes");
+    if (read.problems.length > 0) return fail("$.threadNotes", read.problems[0]!);
+    if (read.notes.length > 0) threadNotes = read.notes;
+  }
   return {
     ok: true,
     value: {
@@ -728,11 +772,12 @@ export function parseGuideSnapshot(input: unknown, options: GuideSnapshotParseOp
       source: source.value,
       ...(generator.value !== undefined && { generator: generator.value }),
       ...(theme.value !== undefined && { theme: theme.value }),
+      ...(threadNotes !== undefined && { threadNotes }),
     },
   };
 }
 
-/** Parse serialized JSON into a snapshot (version 1 to 5). Never throws. */
+/** Parse serialized JSON into a snapshot (version 1 to 6). Never throws. */
 export function parseGuideSnapshotJson(text: string, options: GuideSnapshotParseOptions = {}): GuideSnapshotParseResult {
   let input: unknown;
   try {

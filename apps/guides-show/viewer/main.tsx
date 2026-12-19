@@ -30,12 +30,34 @@ import { setStorageBackend } from '@plannotator/ui/utils/storage';
 import { ThemeProvider } from '@plannotator/ui/components/ThemeProvider';
 import { ModeToggle } from '@plannotator/ui/components/ModeToggle';
 import { TooltipProvider } from '@plannotator/ui/components/Tooltip';
-import { readEmbeddedGuideSnapshot, type GuideSnapshot } from '@plannotator/core/guide-format';
+import {
+  GUIDE_HOSTED_META_NAME,
+  GUIDE_PAYLOAD_META_NAME,
+  readEmbeddedGuideSnapshot,
+  type GuideSnapshot,
+} from '@plannotator/core/guide-format';
 import type { GuideOverviewDiagram } from '@plannotator/core/guide';
-import { GuideSectionSkeleton, GuideViewer } from '@plannotator/guide-viewer';
-import { ReadOnlyDiffRenderer, getReadOnlyDiffRendererProps } from './ReadOnlyDiffRenderer';
+import { GuideSectionSkeleton, GuideViewer, type GuideDiffRendererContext } from '@plannotator/guide-viewer';
+import { ReadOnlyDiffRenderer, type ReadOnlyDiffRendererExtraProps } from './ReadOnlyDiffRenderer';
 import { PortableWorkerPool, preparePortableWorkerFactory } from './portablePool';
-import { HostedDownloadButton, loadHostedEncryptedSnapshot, readHostedPage } from './hosted';
+
+type HostedModule = typeof import('./hosted');
+type ViewerContextNotesModule = typeof import('./ViewerContextNotes');
+
+function readHostedMeta(doc: Document): { hostedUrl: string | null; payloadUrl: string | null } {
+  const meta = (name: string): string | null => {
+    const content = doc.querySelector(`meta[name="${name}"]`)?.getAttribute('content')?.trim();
+    return content ? content : null;
+  };
+  return { hostedUrl: meta(GUIDE_HOSTED_META_NAME), payloadUrl: meta(GUIDE_PAYLOAD_META_NAME) };
+}
+
+function snapshotHasInlineNotes(snapshot: GuideSnapshot): boolean {
+  if ((snapshot.threadNotes?.length ?? 0) > 0) return true;
+  return snapshot.guide.sections.some((section) =>
+    section.diffs.some((ref) => (ref.notes?.length ?? 0) > 0),
+  );
+}
 
 // 1. Settings: localStorage if usable (private mode / disabled storage throw
 //    on access), else memory for the life of the page. Keys are namespaced so
@@ -133,28 +155,48 @@ function BrandLink() {
   );
 }
 
-function App({ snapshot, workerFactory, hosted }: { snapshot: GuideSnapshot; workerFactory: (() => Worker) | null; hosted: boolean }) {
+function App({
+  snapshot,
+  workerFactory,
+  hostedMod,
+  contextNotesMod,
+}: {
+  snapshot: GuideSnapshot;
+  workerFactory: (() => Worker) | null;
+  hostedMod: HostedModule | null;
+  contextNotesMod: ViewerContextNotesModule | null;
+}) {
   // Only a hosted page offers the download: a downloaded file IS the export.
   // The attribution link is on every guides.show-rendered page (portable and
   // hosted); the in-app review UI composes its own header and never sees this.
+  const HostedDownloadButton = hostedMod?.HostedDownloadButton;
   const headerActions = (
     <>
       <BrandLink />
-      {hosted && <HostedDownloadButton snapshot={snapshot} scriptUrl={import.meta.url} />}
+      {HostedDownloadButton && <HostedDownloadButton snapshot={snapshot} scriptUrl={import.meta.url} />}
       <ModeToggle />
     </>
   );
-  const view = (
+  const renderGuide = (
+    getDiffRendererProps?: (ctx: GuideDiffRendererContext) => ReadOnlyDiffRendererExtraProps,
+  ) => (
     <GuideViewer
       snapshot={snapshot}
       DiffRenderer={ReadOnlyDiffRenderer}
-      getDiffRendererProps={getReadOnlyDiffRendererProps}
+      getDiffRendererProps={getDiffRendererProps}
       sourceLine={<SourceLine snapshot={snapshot} />}
       headerActions={headerActions}
       renderOverviewDiagram={renderOverviewDiagram}
       renderChapterDiagram={renderChapterDiagram}
       className="min-h-screen bg-background text-foreground"
     />
+  );
+  const view = contextNotesMod ? (
+    <contextNotesMod.ViewerWithContextNotes snapshot={snapshot}>
+      {(getDiffRendererProps) => renderGuide(getDiffRendererProps)}
+    </contextNotesMod.ViewerWithContextNotes>
+  ) : (
+    renderGuide()
   );
   return workerFactory ? <PortableWorkerPool workerFactory={workerFactory}>{view}</PortableWorkerPool> : view;
 }
@@ -163,7 +205,7 @@ async function boot() {
   const rootEl = document.getElementById('root');
   if (!rootEl) throw new Error('portable guide: #root missing');
 
-  const page = readHostedPage(document);
+  const page = readHostedMeta(document);
   const hosted = page.hostedUrl !== null;
 
   // 2. Snapshot. Embedded when present (downloaded file, or a hosted plain
@@ -172,6 +214,8 @@ async function boot() {
   //    iterated on with `vite`.
   let parsed = readEmbeddedGuideSnapshot(document);
   const encrypted = !parsed && page.payloadUrl !== null;
+  const hostedModPromise: Promise<HostedModule | null> =
+    hosted || encrypted ? import('./hosted') : Promise.resolve(null);
   if (!parsed && !encrypted && import.meta.env.DEV) {
     const { FIXTURE_V1_PR } = await import('@plannotator/core/guide-format-fixtures');
     parsed = { ok: true, value: FIXTURE_V1_PR };
@@ -196,11 +240,13 @@ async function boot() {
   const skeleton = (palette: string | undefined) =>
     root.render(shell(<div className="min-h-screen bg-background text-foreground"><GuideSectionSkeleton /></div>, palette));
 
+  let hostedMod: HostedModule | null = null;
   if (encrypted && page.payloadUrl) {
     // Hosted encrypted page: the host stamped WHERE the ciphertext is; the key
     // is ours alone (URL fragment, never sent). Skeleton while it travels.
     skeleton(undefined);
-    const loaded = await loadHostedEncryptedSnapshot(page.payloadUrl, location.hash);
+    hostedMod = await hostedModPromise;
+    const loaded = await hostedMod!.loadHostedEncryptedSnapshot(page.payloadUrl, location.hash);
     switch (loaded.kind) {
       case 'missing-key':
         root.render(shell(<ErrorCard title="This link is missing its key" detail="The key is the part of the link after #. Ask for the full link, including the fragment." />, undefined));
@@ -230,16 +276,31 @@ async function boot() {
   }
   const palette = parsed.value.theme?.palette;
 
-  // 3. Worker (best effort). Preparing it means fetching the worker script and
-  //    probing how this browser lets us construct one, so show the guide's
-  //    own loading state meanwhile instead of the plain-text fallback.
+  // 3. Worker + optional chunks (best effort, in parallel).
+  //    Preparing the worker means fetching its script and probing how this
+  //    browser lets us construct one, so show the guide's own loading state
+  //    meanwhile instead of the plain-text fallback.
   skeleton(palette);
-  const workerFactory = await preparePortableWorkerFactory();
+  const [workerFactory, resolvedHostedMod, contextNotesMod] = await Promise.all([
+    preparePortableWorkerFactory(),
+    hostedMod ? Promise.resolve(hostedMod) : hostedModPromise.catch(() => null),
+    snapshotHasInlineNotes(parsed.value) ? import('./ViewerContextNotes').catch(() => null) : Promise.resolve(null),
+  ]);
   // 4. Render. Observable for smoke tests and support: which highlighting path
   //    this page took, and whether it is a hosted page.
   document.documentElement.dataset.pgrHighlighter = workerFactory ? 'worker' : 'main-thread';
   if (hosted) document.documentElement.dataset.pgrHosted = encrypted ? 'encrypted' : 'plain';
-  root.render(shell(<App snapshot={parsed.value} workerFactory={workerFactory} hosted={hosted} />, palette));
+  root.render(
+    shell(
+      <App
+        snapshot={parsed.value}
+        workerFactory={workerFactory}
+        hostedMod={hosted ? resolvedHostedMod : null}
+        contextNotesMod={contextNotesMod}
+      />,
+      palette,
+    ),
+  );
 }
 
 void boot();

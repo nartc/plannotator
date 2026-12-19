@@ -10,3 +10,36 @@ html, body { margin: 0; min-height: 100%; }
 
 /* Controls: no double-tap-to-zoom delay on touch; the page itself still pinch-zooms. */
 button, a, [role="button"] { touch-action: manipulation; }
+
+/* Inline context notes (v4/v5 GuideDiffNote[] and v6 threadNotes).
+   `contain: inline-size` ensures closed nowrap note previews never widen the
+   diff code column when line wrapping is enabled. */
+.context-note-slot { margin: 4px 0.25rem; font-family: var(--font-sans); white-space: normal; contain: inline-size; }
+.pgr-ctxn { color: var(--foreground); }
+.pgr-ctxn-line { border-radius: 8px; background: color-mix(in oklab, color-mix(in oklab, var(--background) 92%, var(--muted)) 95%, var(--primary)); }
+.pgr-ctxn-line[data-stale] { background: color-mix(in oklch, var(--muted) 40%, var(--card)); }
+.pgr-ctxn-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 28px; padding: 0 10px; border: 0; border-radius: 8px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.pgr-ctxn-row:focus-visible { outline: 2px solid color-mix(in oklch, var(--primary) 60%, transparent); outline-offset: 1px; }
+.pgr-ctxn-h { flex: none; display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; line-height: 18px; color: var(--muted-foreground); }
+.pgr-ctxn-h b { flex: none; color: var(--foreground); font-weight: 600; }
+.pgr-ctxn-range { font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; color: var(--muted-foreground); }
+.pgr-ctxn-first { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--muted-foreground); }
+.pgr-ctxn-chev { flex: none; color: var(--muted-foreground); transition: transform 0.15s ease-out; }
+.pgr-ctxn-line[data-open] .pgr-ctxn-chev { transform: rotate(180deg); }
+.pgr-ctxn-line[data-open] .pgr-ctxn-row { padding-block: 5px; }
+.pgr-ctxn-line[data-open] .pgr-ctxn-h { display: block; flex: 1 1 auto; overflow-wrap: anywhere; }
+.pgr-ctxn-h .pgr-ctxn-by { display: inline; }
+.pgr-ctxn-open { padding: 0 12px 10px 30px; }
+.pgr-ctxn-by { display: block; font-size: 12px; line-height: 18px; color: var(--muted-foreground); overflow-wrap: anywhere; }
+.pgr-ctxn-t { margin: 4px 0 0; font-size: 13.5px; line-height: 1.5; white-space: pre-line; overflow-wrap: anywhere; }
+[data-stale] .pgr-ctxn-t { color: var(--muted-foreground); }
+.pgr-ctxn-stale { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; padding-top: 8px; border-top: 1px solid color-mix(in oklch, var(--border) 60%, transparent); font-size: 12.5px; line-height: 1.4; color: var(--muted-foreground); }
+@media (max-width: 640px) {
+  .pgr-ctxn-open { padding-left: 12px; }
+}
+@media (pointer: coarse) {
+  .pgr-ctxn-row { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pgr-ctxn-chev { transition: none; }
+}

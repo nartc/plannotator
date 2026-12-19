@@ -14,7 +14,7 @@ import * as z from "zod";
 import { FIXTURE_PATCH_TS_JSON, FIXTURE_V1_LOCAL } from "@plannotator/core/guide-format-fixtures";
 import { buildGuideSnapshot } from "@plannotator/core/guide-format";
 import { INBOX_GUIDE_FIELD_DESCRIPTION, INBOX_GUIDE_FIELD_DESCRIPTION_WITH_NOTES, INBOX_NOTE_BLOCK_LINE, INBOX_REVIEW_NOTES_RULE } from "@plannotator/core/inbox-review";
-import { GUIDE_BRIEF_EXAMPLE, GUIDE_BRIEF_EXAMPLE_WITH_NOTE, checkInboxGuide } from "./inbox-guides";
+import { GUIDE_BRIEF_EXAMPLE, GUIDE_BRIEF_EXAMPLE_WITH_NOTE, checkInboxGuide, snapshotWithoutNotes } from "./inbox-guides";
 import { createInboxMcpServer, SEND_BODY_DESCRIPTION, type InboxMcpContext } from "./inbox-mcp";
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "plannotator-context-notes-")));
@@ -103,6 +103,28 @@ describe("submit_guide: the guide author's notes", () => {
     if (!checked.ok) return;
     expect(checked.snapshot.version).toBe(1);
     expect(checked.snapshot.guide.sections.some((s) => s.diffs.some((d) => "notes" in d))).toBe(false);
+  });
+
+  test("snapshot v6 (threadNotes) is export-only: refused on submit_guide even when Code review is on, and snapshotWithoutNotes strips threadNotes defensively", () => {
+    const { reviewed: _r, ...base } = FIXTURE_V1_LOCAL.guide;
+    const v6 = buildGuideSnapshot({
+      guide: { ...base, sections: base.sections.map((s, i) => (i === 0 ? { ...s, diffs: s.diffs.map((d) => ({ ...d, notes: [note] })) } : s)) },
+      reviewed: [false, false],
+      review: { rawPatch: FIXTURE_PATCH_TS_JSON, gitRef: "origin/main..HEAD", source: FIXTURE_V1_LOCAL.source },
+      threadNotes: [{ file: "src/auth.ts", side: "new", lineStart: 2, lineEnd: 4, text: "Thread note", agent: "Claude Code" }],
+      exportedAt: FIXTURE_V1_LOCAL.exportedAt,
+    });
+    expect(v6.version).toBe(6);
+
+    const rejected = checkInboxGuide({ snapshot: v6 }, root, { codeReview: true, review: true });
+    expect(rejected.ok).toBe(false);
+    if (!rejected.ok) expect(rejected.error).toContain("Unsupported snapshot version: 6");
+
+    const stripped = snapshotWithoutNotes(v6);
+    expect(stripped).not.toBeNull();
+    expect(stripped!.version).toBe(1);
+    expect("threadNotes" in stripped!).toBe(false);
+    expect(stripped!.guide.sections.some((s) => s.diffs.some((d) => "notes" in d))).toBe(false);
   });
 });
 

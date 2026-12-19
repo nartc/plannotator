@@ -6,7 +6,7 @@
  */
 import { describe, expect, test } from 'bun:test';
 import { FIXTURE_V1_PR } from '@plannotator/core/guide-format-fixtures';
-import { GUIDE_HOSTED_META_NAME, GUIDE_PAYLOAD_META_NAME, guideExportFilename, readEmbeddedGuideSnapshot } from '@plannotator/core/guide-format';
+import { buildGuideSnapshot, GUIDE_HOSTED_META_NAME, GUIDE_PAYLOAD_META_NAME, guideExportFilename, readEmbeddedGuideSnapshot } from '@plannotator/core/guide-format';
 import { compress } from '@plannotator/core/compress';
 import { encrypt } from '@plannotator/core/crypto';
 import { buildPortableGuideFile, loadHostedEncryptedSnapshot, readShareKey, readViewerAssetsFromDocument, type ViewerDocumentLike } from './hosted';
@@ -129,5 +129,40 @@ describe('readViewerAssetsFromDocument + buildPortableGuideFile', () => {
   test('refuses a viewer base createGuideHtml would not accept (plain http off localhost)', () => {
     const viewer = { baseUrl: 'http://10.0.0.5/v1/', js: 'viewer.js', css: 'viewer.css' };
     expect(buildPortableGuideFile(FIXTURE_V1_PR, viewer)).toBeNull();
+  });
+
+  test('encrypted v6 snapshot round-trips through loadHostedEncryptedSnapshot and client-side portable download preserves threadNotes', async () => {
+    const { reviewed: _r, ...base } = FIXTURE_V1_PR.guide;
+    const v6 = buildGuideSnapshot({
+      guide: base,
+      reviewed: FIXTURE_V1_PR.guide.reviewed,
+      review: { ...FIXTURE_V1_PR.review, source: FIXTURE_V1_PR.source },
+      threadNotes: [{ file: 'src/auth.ts', side: 'new', lineStart: 2, lineEnd: 3, text: 'Thread note preserved.', agent: 'Claude Code' }],
+      exportedAt: FIXTURE_V1_PR.exportedAt,
+    });
+    expect(v6.version).toBe(6);
+
+    const { ciphertext, key } = await encrypt(await compress(v6));
+    const loaded = await loadHostedEncryptedSnapshot(
+      'https://guides.nartchome.workers.dev/api/g/v6test',
+      `#key=${key}`,
+      fakeFetch(ciphertext),
+    );
+    expect(loaded.kind).toBe('ok');
+    if (loaded.kind !== 'ok') return;
+    expect(loaded.snapshot).toEqual(v6);
+
+    const viewer = {
+      baseUrl: 'https://guides.nartchome.workers.dev/v1/',
+      js: 'viewer.abc123.js',
+      css: 'viewer.def456.css',
+      jsIntegrity: 'sha384-js',
+      cssIntegrity: 'sha384-css',
+    };
+    const file = buildPortableGuideFile(loaded.snapshot, viewer)!;
+    const embedded = /<script id="plannotator-guided-review" type="application\/json">([\s\S]*?)<\/script>/.exec(file.html);
+    const parsed = readEmbeddedGuideSnapshot({ getElementById: () => (embedded ? { textContent: embedded[1] } : null) });
+    expect(parsed?.ok).toBe(true);
+    if (parsed?.ok) expect(parsed.value.threadNotes).toEqual(v6.threadNotes);
   });
 });

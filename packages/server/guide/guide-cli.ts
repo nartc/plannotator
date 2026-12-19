@@ -26,7 +26,6 @@ import {
   listGuidePatchFiles,
   parseGuideSnapshot,
   parseGuideSnapshotJson,
-  resolveGuideViewerAssets,
   type GuideSnapshot,
   type GuideSnapshotGenerator,
   type GuideSnapshotSource,
@@ -44,10 +43,18 @@ import {
 } from "@plannotator/shared/guide-store";
 import { getDisplayRepo, getMRLabel, getMRNumberLabel, getPRNumber, parsePRUrl, type PRRef } from "@plannotator/shared/pr-types";
 import { parseRemoteUrl } from "@plannotator/shared/repo";
-import { loadConfig, resolveGuideShareUrl, resolveGuideSharingEnabled } from "@plannotator/shared/config";
+import {
+  isGuideShareStrictSelfHost,
+  loadConfigOrNull,
+  loadManagedSettingsWithStatus,
+  resolveGuideShareTarget,
+  resolveStrictGuideViewerAssets,
+} from "@plannotator/shared/config";
 import { reviewGuideCommand } from "@plannotator/shared/review-guide-open";
 import { validateGuideOutput } from "./guide-review";
-import { GuideShareError, shareGuide, unshareGuide } from "./guide-share";
+import { GuideShareError, shareGuide, unshareGuide, verifyGuideViewerPin } from "./guide-share";
+import { findGuideShareReceipt, recordGuideShareReceipt, removeGuideShareReceipt } from "./guide-share-receipts";
+import { loadInboxGuideSnapshotForShare, type InboxGuideRouteFetch } from "./inbox-guide-share";
 
 export interface GuideCliResult {
   code: 0 | 1 | 2;
@@ -63,12 +70,14 @@ export const GUIDE_CLI_USAGE = [
   "  plannotator guide export --snapshot <snapshot.json> [--out <file.html> | --out -]",
   "  plannotator guide share --id <savedGuideId> | --guide <guide.json> --patch <diff.patch | -> | --snapshot <snapshot.json>",
   "                          [--public] [--ttl <7d | 24h | 30m | 3600>] [--json]",
+  "  plannotator guide share --inbox-message <msg_id> [--machine <id>] [--thread <thread_id>] [--ttl <duration>] [--json]",
   "  plannotator guide unshare <id> --token <deleteToken>",
   "  plannotator guide import --guide <guide.json> --patch <diff.patch | -> | --snapshot <snapshot.json> [--pr <url>]",
   "",
-  "Export a Guided Review as one portable HTML file (the viewer loads from guides.show),",
-  "or share it as a link on guides.show (or your own deployment of it: PLANNOTATOR_GUIDE_SHARE_URL,",
-  "or `guideShareUrl` in config.json in the data dir; `plannotator data-dir` prints it).",
+  "Export a Guided Review as one portable HTML file (the viewer loads from guides.show, or your self-host",
+  "in strict mode), or share it as a link on guides.show or your own self-host deployment",
+  "(PLANNOTATOR_GUIDE_SHARE_URL, or `guideShareUrl` in <active Plannotator data directory>/config.json —",
+  "run `plannotator data-dir` to print the active data directory, e.g. ~/.plannotator by default).",
   "",
   "Import saves a guide you wrote, checked as for export, so the next `plannotator review` of this",
   "repository (or of --pr) lists it under Guides. It prints the new id and never replaces a saved guide.",
@@ -88,16 +97,19 @@ export const GUIDE_CLI_USAGE = [
   "                     A --pr that names a different PR than the guide is refused.",
   "",
   "Share options:",
-  "  --public           Store the guide unencrypted so the link can unfurl with a preview. By default the",
-  "                     upload is end-to-end encrypted: the host never sees the code and the key lives",
-  "                     only in the link (the part after #).",
-  "  --ttl <duration>   Remove the link automatically after this long: seconds, or 30m / 24h / 7d.",
-  "                     Default: the link stays until you unshare it.",
-  "  --json             Print { id, url, deleteToken, expiresAt? } instead of the bare URL",
-  "  --token <t>        (unshare) The delete token printed when the guide was shared",
+  "  --inbox-message <id> Share a Guided Review from Plannotator Inbox (strict self-host, encrypted only)",
+  "  --machine <id>       (with --inbox-message) Linked machine id (`ibx_...`) that owns the Inbox thread",
+  "  --thread <id>        (with --inbox-message) Expected Inbox thread id (verified against the guide)",
+  "  --public             Store the guide unencrypted so the link can unfurl with a preview (forbidden in strict",
+  "                       self-host mode). By default the upload is end-to-end encrypted: the host never sees the",
+  "                       code and the key lives only in the link (the part after #).",
+  "  --ttl <duration>     Remove the link automatically after this long: seconds, or 30m / 24h / 7d.",
+  "                       Default: the host's default (indefinite on guides.show; 30d on self-host).",
+  "  --json               Print { id, url, deleteToken, expiresAt? } instead of the bare URL",
+  "  --token <t>          (unshare) The delete token printed when the guide was shared",
   "",
-  "Sharing is refused while PLANNOTATOR_SHARE=disabled (or `share: \"disabled\"` in config.json),",
-  "or while an organization's managed settings disable it.",
+  "Sharing is refused while PLANNOTATOR_SHARE=disabled (or `share: \"disabled\"` in <active Plannotator data directory>/config.json;",
+  "run `plannotator data-dir` to locate it), or while an organization's managed settings disable it.",
   "",
   "Exit codes: 0 done · 1 not found / not exportable / invalid guide, snapshot or PR URL / share service error / could not save · 2 usage",
 ].join("\n");
@@ -131,11 +143,12 @@ export function parseGuideShareTtl(text: string): number | null {
   return Number.isSafeInteger(seconds) ? seconds : null;
 }
 
-/** What `runGuideCli` may inject: stdin for `--patch -`, a fixed clock, a fetch for the share service. */
+/** What `runGuideCli` may inject: stdin for `--patch -`, a fixed clock, a fetch for the share service, and an Inbox HTTP route fetcher. */
 export interface GuideCliIo {
   stdin?: () => string;
   now?: string;
   fetch?: typeof fetch;
+  inboxFetch?: InboxGuideRouteFetch;
 }
 
 export function runGuideList(): GuideCliResult {
@@ -389,8 +402,12 @@ export function runGuideExport(argv: string[], env: NodeJS.ProcessEnv = process.
   if (!source.ok) return source.result;
   const { snapshot } = source;
 
-  const viewer = resolveGuideViewerAssets(GUIDE_VIEWER_MANIFEST, { baseUrl: viewerOpt.value ?? env.PLANNOTATOR_GUIDE_VIEWER_URL });
-  const html = createGuideHtml(snapshot, { viewer });
+  const viewerRes = resolveStrictGuideViewerAssets(GUIDE_VIEWER_MANIFEST, loadConfigOrNull(), env, {
+    cliViewerUrl: viewerOpt.value,
+    managedStatus: loadManagedSettingsWithStatus(),
+  });
+  if (!viewerRes.ok) return { code: 1, stderr: `${viewerRes.message}\n` };
+  const html = createGuideHtml(snapshot, { viewer: viewerRes.viewer });
   if (outOpt.value === "-") return { code: 0, stdout: html };
   const outPath = resolve(cwd, outOpt.value ?? guideExportFilename(snapshot.guide.title));
   try {
@@ -419,47 +436,126 @@ export async function runGuideShare(argv: string[], env: NodeJS.ProcessEnv = pro
     ttlSeconds = parsed;
   }
 
+  const inboxMsgOpt = takeOption(ttlOpt.rest, "--inbox-message");
+  if ("error" in inboxMsgOpt) return { code: 2, stderr: `${inboxMsgOpt.error}\n\n${GUIDE_CLI_USAGE}\n` };
+  const machineOpt = takeOption(inboxMsgOpt.rest, "--machine");
+  if ("error" in machineOpt) return { code: 2, stderr: `${machineOpt.error}\n\n${GUIDE_CLI_USAGE}\n` };
+  const threadOpt = takeOption(machineOpt.rest, "--thread");
+  if ("error" in threadOpt) return { code: 2, stderr: `${threadOpt.error}\n\n${GUIDE_CLI_USAGE}\n` };
+
+  const isInboxShare = inboxMsgOpt.value !== undefined;
+  if (!isInboxShare && (machineOpt.value !== undefined || threadOpt.value !== undefined)) {
+    return { code: 2, stderr: `--machine and --thread require --inbox-message.\n\n${GUIDE_CLI_USAGE}\n` };
+  }
+
   // Every argument is validated before the sharing gate so usage mistakes
   // still read as usage (exit 2), the same as `export`.
-  const parsedSource = parseSourceArgs(ttlOpt.rest);
-  if (!parsedSource.ok) return parsedSource.result;
-  if (parsedSource.args.rest.length > 0) return { code: 2, stderr: `Unknown argument: ${parsedSource.args.rest[0]}\n\n${GUIDE_CLI_USAGE}\n` };
-
-  if (!resolveGuideSharingEnabled(loadConfig(), env)) {
-    return { code: 1, stderr: "Sharing is disabled (by an organization's managed settings, PLANNOTATOR_SHARE=disabled, or share: \"disabled\" in the data dir's config.json). Use `plannotator guide export` for a local file instead.\n" };
+  let parsedSourceArgs: SourceArgs | undefined;
+  if (isInboxShare) {
+    if (threadOpt.rest.length > 0) {
+      return { code: 2, stderr: `Unknown or conflicting argument with --inbox-message: ${threadOpt.rest[0]}\n\n${GUIDE_CLI_USAGE}\n` };
+    }
+  } else {
+    const parsedSource = parseSourceArgs(threadOpt.rest);
+    if (!parsedSource.ok) return parsedSource.result;
+    if (parsedSource.args.rest.length > 0) return { code: 2, stderr: `Unknown argument: ${parsedSource.args.rest[0]}\n\n${GUIDE_CLI_USAGE}\n` };
+    parsedSourceArgs = parsedSource.args;
   }
-  const source = loadSnapshotSource(parsedSource.args, cwd, io);
-  if (!source.ok) return source.result;
-  // One link per saved guide: the envelope is the only place the delete token
-  // lives, so a second upload would orphan the first on the host.
-  const existing = source.saved?.share;
-  if (existing) {
-    return {
-      code: 1,
-      stderr: [
-        `Guide ${source.saved!.id} already has a share link: ${existing.url}`,
-        `Remove it first: plannotator guide unshare ${existing.id} --token ${existing.deleteToken}`,
-        "",
-      ].join("\n"),
-    };
+
+  const config = loadConfigOrNull();
+  const managedStatus = loadManagedSettingsWithStatus();
+  const target = resolveGuideShareTarget(config, env, {
+    requireSelfHost: isInboxShare,
+    managedStatus,
+  });
+  if (!target.ok) {
+    return { code: 1, stderr: `${target.message}\n` };
+  }
+  if (target.strict && publicFlag.present) {
+    return { code: 1, stderr: "Share failed: --public (unencrypted) uploads are disabled in strict self-host mode. Nothing uploaded.\n" };
+  }
+
+  let snapshot: GuideSnapshot;
+  let saved: { repoKey: string; id: string; share?: SavedGuideShare } | undefined;
+  let extraWarnings: string[] = [];
+
+  if (isInboxShare) {
+    if (!io.inboxFetch) {
+      return { code: 1, stderr: "Cannot read Inbox message: no Plannotator Inbox connection is available.\n" };
+    }
+    const loaded = await loadInboxGuideSnapshotForShare({
+      messageId: inboxMsgOpt.value!,
+      machine: machineOpt.value,
+      thread: threadOpt.value,
+      inboxFetch: io.inboxFetch,
+    });
+    if (!loaded.ok) return { code: 1, stderr: `${loaded.error}\n` };
+    snapshot = loaded.snapshot;
+    extraWarnings = loaded.warnings;
+  } else {
+    const source = loadSnapshotSource(parsedSourceArgs!, cwd, io);
+    if (!source.ok) return source.result;
+    // One link per saved guide: the envelope is the only place the delete token
+    // lives, so a second upload would orphan the first on the host.
+    const existing = source.saved?.share;
+    if (existing) {
+      return {
+        code: 1,
+        stderr: [
+          `Guide ${source.saved!.id} already has a share link: ${existing.url}`,
+          `Remove it first: plannotator guide unshare ${existing.id} --token ${existing.deleteToken}`,
+          "",
+        ].join("\n"),
+      };
+    }
+    snapshot = source.snapshot;
+    saved = source.saved;
+  }
+
+  if (target.strict) {
+    try {
+      await verifyGuideViewerPin(target.origin, GUIDE_VIEWER_MANIFEST, io.fetch);
+    } catch (e) {
+      if (e instanceof GuideShareError) return { code: 1, stderr: `${e.message}\n` };
+      throw e;
+    }
   }
 
   const mode = publicFlag.present ? "plain" : "encrypted";
-  const serviceUrl = resolveGuideShareUrl(loadConfig(), env);
+  const serviceUrl = target.serviceUrl;
   let shared;
   try {
-    shared = await shareGuide(source.snapshot, { serviceUrl, mode, ttlSeconds, viewer: GUIDE_VIEWER_MANIFEST, fetch: io.fetch });
+    shared = await shareGuide(snapshot, {
+      serviceUrl,
+      mode,
+      ttlSeconds,
+      viewer: GUIDE_VIEWER_MANIFEST,
+      uploadToken: target.uploadToken,
+      rejectRedirects: target.strict,
+      validateResponseOrigin: target.strict,
+      fetch: io.fetch,
+    });
   } catch (e) {
     if (e instanceof GuideShareError) return { code: 1, stderr: `${e.message}\n` };
     throw e;
   }
-  if (source.saved) {
-    updateGuideShare(source.saved.repoKey, source.saved.id, {
+  const createdAt = io.now ?? new Date().toISOString();
+  if (saved) {
+    updateGuideShare(saved.repoKey, saved.id, {
       id: shared.id,
       url: shared.url,
-      createdAt: io.now ?? new Date().toISOString(),
+      createdAt,
       deleteToken: shared.deleteToken,
       serviceUrl,
+    });
+  } else if (isInboxShare) {
+    recordGuideShareReceipt({
+      id: shared.id,
+      url: shared.url,
+      serviceUrl,
+      deleteToken: shared.deleteToken,
+      messageId: inboxMsgOpt.value!,
+      createdAt,
     });
   }
 
@@ -467,7 +563,8 @@ export async function runGuideShare(argv: string[], env: NodeJS.ProcessEnv = pro
   const how = mode === "encrypted" ? "encrypted, key in the link" : "public, unencrypted";
   const expiry = shared.expiresAt ? `, expires ${shared.expiresAt}` : "";
   const stderr = [
-    `Shared ${source.snapshot.guide.title} (${kb} KB, ${how}${expiry})`,
+    ...extraWarnings,
+    `Shared ${snapshot.guide.title} (${kb} KB, ${how}${expiry})`,
     `Delete with: plannotator guide unshare ${shared.id} --token ${shared.deleteToken}`,
     "",
   ].join("\n");
@@ -478,29 +575,95 @@ export async function runGuideShare(argv: string[], env: NodeJS.ProcessEnv = pro
   return { code: 0, stdout: `${shared.url}\n`, stderr };
 }
 
+const BASE64URL_SHARE_ID_PATTERN = /^[A-Za-z0-9_-]{22}$/;
+
+/**
+ * Parse `unshare` arguments without rejecting valid 22-char base64url share IDs
+ * or `--token` delete tokens that happen to begin with `--` (F35).
+ */
+function parseUnshareArgs(argv: string[]): { ok: true; id: string; token: string } | { ok: false; error: string } {
+  let token: string | undefined;
+  const positionals: Array<{ value: string; afterSeparator: boolean }> = [];
+  let afterSeparator = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (!afterSeparator && arg === "--") {
+      afterSeparator = true;
+      continue;
+    }
+    if (!afterSeparator && arg === "--token") {
+      const next = argv[i + 1];
+      if (next === undefined || next.length === 0) return { ok: false, error: "--token requires a value" };
+      token = next;
+      i++;
+      continue;
+    }
+    if (!afterSeparator && arg.startsWith("--token=")) {
+      const value = arg.slice("--token=".length);
+      if (value.length === 0) return { ok: false, error: "--token requires a value" };
+      token = value;
+      continue;
+    }
+    positionals.push({ value: arg, afterSeparator });
+  }
+
+  const first = positionals[0];
+  if (!first) return { ok: false, error: "unshare needs the shared guide id." };
+  if (first.value.startsWith("--") && !first.afterSeparator && !BASE64URL_SHARE_ID_PATTERN.test(first.value)) {
+    return { ok: false, error: "unshare needs the shared guide id." };
+  }
+  if (positionals.length > 1) return { ok: false, error: `Unknown argument: ${positionals[1]!.value}` };
+  if (!token) return { ok: false, error: "unshare needs --token <deleteToken>." };
+  return { ok: true, id: first.value, token };
+}
+
 /**
  * `plannotator guide unshare <id> --token <t>`: remove the link on the host;
- * forget it on any saved envelope that recorded it. A link some saved guide
- * remembers is removed from the host it was created on, whatever the
- * configured share URL is now; otherwise the configured host is used.
+ * forget it on any saved envelope or local CLI receipt that recorded it. A link
+ * recorded on disk is removed from the host it was created on; otherwise the
+ * configured host is resolved fail-closed (never falling back to guides.show
+ * when strict mode is active or config/managed settings fail to load).
  */
 export async function runGuideUnshare(argv: string[], env: NodeJS.ProcessEnv = process.env, io: GuideCliIo = {}): Promise<GuideCliResult> {
-  const tokenOpt = takeOption(argv, "--token");
-  if ("error" in tokenOpt) return { code: 2, stderr: `${tokenOpt.error}\n\n${GUIDE_CLI_USAGE}\n` };
-  const [id, ...extra] = tokenOpt.rest;
-  if (!id || id.startsWith("--")) return { code: 2, stderr: `unshare needs the shared guide id.\n\n${GUIDE_CLI_USAGE}\n` };
-  if (extra.length > 0) return { code: 2, stderr: `Unknown argument: ${extra[0]}\n\n${GUIDE_CLI_USAGE}\n` };
-  if (!tokenOpt.value) return { code: 2, stderr: `unshare needs --token <deleteToken>.\n\n${GUIDE_CLI_USAGE}\n` };
+  const parsed = parseUnshareArgs(argv);
+  if (!parsed.ok) return { code: 2, stderr: `${parsed.error}\n\n${GUIDE_CLI_USAGE}\n` };
+  const { id, token } = parsed;
+
   const remembered = listAllSavedGuides().filter(({ envelope }) => envelope.share?.id === id);
-  const serviceUrl = remembered[0]?.envelope.share?.serviceUrl ?? resolveGuideShareUrl(loadConfig(), env);
+  const receipt = findGuideShareReceipt(id);
+  const recordedServiceUrl = remembered[0]?.envelope.share?.serviceUrl ?? receipt?.serviceUrl;
+
+  const config = loadConfigOrNull();
+  const managedStatus = loadManagedSettingsWithStatus();
+
+  let serviceUrl: string;
+  let rejectRedirects: boolean;
+  if (recordedServiceUrl) {
+    serviceUrl = recordedServiceUrl;
+    rejectRedirects =
+      managedStatus.failed ||
+      config === null ||
+      isGuideShareStrictSelfHost(config, env, managedStatus);
+  } else {
+    const target = resolveGuideShareTarget(config, env, {
+      requireSelfHost: false,
+      requireUploadToken: false,
+      managedStatus,
+    });
+    if (!target.ok) return { code: 1, stderr: `${target.message}\n` };
+    serviceUrl = target.serviceUrl;
+    rejectRedirects = target.strict;
+  }
 
   try {
-    await unshareGuide(id, tokenOpt.value, { serviceUrl, fetch: io.fetch });
+    await unshareGuide(id, token, { serviceUrl, rejectRedirects, fetch: io.fetch });
   } catch (e) {
     if (e instanceof GuideShareError) return { code: 1, stderr: `${e.message}\n` };
     throw e;
   }
   for (const { repoKey, id: savedId } of remembered) updateGuideShare(repoKey, savedId, null);
+  removeGuideShareReceipt(id);
   return { code: 0, stdout: "Removed\n" };
 }
 

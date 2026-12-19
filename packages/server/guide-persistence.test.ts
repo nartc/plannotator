@@ -20,9 +20,10 @@
  */
 
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { __setManagedSettingsPathForTest } from "@plannotator/shared/config";
 import type { CodeGuideOutput } from "@plannotator/shared/guide";
 import {
   deriveGuideRepoKeyFallback,
@@ -487,6 +488,107 @@ for (const serverCase of serverCases) {
         else process.env.PLANNOTATOR_GUIDE_SHARE_URL = previousShareUrl;
         if (previousShare === undefined) delete process.env.PLANNOTATOR_SHARE;
         else process.env.PLANNOTATOR_SHARE = previousShare;
+      }
+    });
+
+    test("strict self-host enforces origin-matched Bearer auth, encryptedOnly, preflight viewer pin HEAD, and fails closed on broken config/managed settings", async () => {
+      useTempDataDir();
+      const patch = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ a/a.ts\n@@ -1 +1 @@\n-old\n+new\n";
+      saveGuidePatch(repoKey, "1000-strict", patch);
+      saveGuide(repoKey, "1000-strict", envelope({
+        review: { gitRef: "HEAD", source: { kind: "local", repo: "acme/demo" }, patchFile: "1000-strict.patch" },
+      }));
+
+      const seenAuth: Array<string | null> = [];
+      const seenHeads: string[] = [];
+      let viewerStatus = 200;
+      const host = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        async fetch(req) {
+          const u = new URL(req.url);
+          if (req.method === "HEAD" && u.pathname.startsWith("/v1/")) {
+            seenHeads.push(u.pathname);
+            return new Response(null, { status: viewerStatus });
+          }
+          if (req.method === "POST" && u.pathname === "/api/g") {
+            seenAuth.push(req.headers.get("authorization"));
+            return Response.json({ id: "StrictId0123456789abcd", url: `${u.origin}/g/StrictId0123456789abcd`, deleteToken: "strict-del" }, { status: 201 });
+          }
+          return new Response("nope", { status: 404 });
+        },
+      });
+      const selfOrigin = `http://127.0.0.1:${host.port}`;
+      const token = "strict-review-token";
+      const prevShareUrl = process.env.PLANNOTATOR_GUIDE_SHARE_URL;
+      const prevShare = process.env.PLANNOTATOR_SHARE;
+      const prevStrict = process.env.PLANNOTATOR_GUIDE_SHARE_STRICT;
+      delete process.env.PLANNOTATOR_GUIDE_SHARE_URL;
+      delete process.env.PLANNOTATOR_SHARE;
+      delete process.env.PLANNOTATOR_GUIDE_SHARE_STRICT;
+
+      const server = await serverCase.start();
+      const sameOrigin = new URL(server.url).origin;
+      const jsonHeaders = { "Content-Type": "application/json", Origin: sameOrigin };
+      const managedPath = join(dataDir, "managed-strict.json");
+      let prevManaged: string | null = null;
+      try {
+        // Malformed config.json fails closed: share-info disabled, POST /share 500, export 500, zero outbound calls.
+        writeFileSync(join(dataDir, "config.json"), "{broken");
+        expect(await (await fetch(`${server.url}/api/guide/saved:1000-strict/share-info`)).json()).toEqual({ enabled: false, serviceUrl: "" });
+        expect((await fetch(`${server.url}/api/guide/saved:1000-strict/share`, { method: "POST", headers: jsonHeaders, body: "{}" })).status).toBe(500);
+        expect((await fetch(`${server.url}/api/guide/saved:1000-strict/export`)).status).toBe(500);
+        expect(seenAuth.length).toBe(0);
+
+        // Valid config + broken managed settings fails closed with zero outbound calls.
+        writeFileSync(
+          join(dataDir, "config.json"),
+          JSON.stringify({ guideShareStrictSelfHost: true, guideShareUrl: selfOrigin, guideShareTokens: { [selfOrigin]: token } }),
+        );
+        writeFileSync(managedPath, "{invalid-managed");
+        prevManaged = __setManagedSettingsPathForTest(managedPath);
+        expect(await (await fetch(`${server.url}/api/guide/saved:1000-strict/share-info`)).json()).toEqual({ enabled: false, serviceUrl: "" });
+        expect((await fetch(`${server.url}/api/guide/saved:1000-strict/share`, { method: "POST", headers: jsonHeaders, body: "{}" })).status).toBe(500);
+        expect((await fetch(`${server.url}/api/guide/saved:1000-strict/export`)).status).toBe(500);
+        expect(seenAuth.length).toBe(0);
+
+        // Valid managed strict mode: share-info advertises encryptedOnly: true.
+        writeFileSync(managedPath, JSON.stringify({ guideShareStrictSelfHost: true, guideShareUrl: selfOrigin }));
+        __setManagedSettingsPathForTest(managedPath);
+        const infoStrict = await (await fetch(`${server.url}/api/guide/saved:1000-strict/share-info`)).json();
+        expect(infoStrict).toEqual({ enabled: true, serviceUrl: selfOrigin, encryptedOnly: true });
+
+        // Public upload rejected with 400 in strict mode.
+        const pubRes = await fetch(`${server.url}/api/guide/saved:1000-strict/share`, { method: "POST", headers: jsonHeaders, body: JSON.stringify({ public: true }) });
+        expect(pubRes.status).toBe(400);
+        expect(seenAuth.length).toBe(0);
+
+        // Missing viewer pin on self-host aborts preflight before POST /api/g.
+        viewerStatus = 404;
+        const missingPin = await fetch(`${server.url}/api/guide/saved:1000-strict/share`, { method: "POST", headers: jsonHeaders, body: "{}" });
+        expect(missingPin.status).toBe(502);
+        expect(seenAuth.length).toBe(0);
+
+        // Viewer pin present: preflight HEAD + Bearer token upload succeeds, and export pins selfHost /v1/.
+        viewerStatus = 200;
+        seenHeads.length = 0;
+        const okRes = await fetch(`${server.url}/api/guide/saved:1000-strict/share`, { method: "POST", headers: jsonHeaders, body: "{}" });
+        expect(okRes.status).toBe(200);
+        expect(seenHeads.length).toBe(2);
+        expect(seenAuth).toEqual([`Bearer ${token}`]);
+
+        const exportHtml = await (await fetch(`${server.url}/api/guide/saved:1000-strict/export`)).text();
+        expect(exportHtml).toContain(`${selfOrigin}/v1/`);
+      } finally {
+        if (prevManaged !== null) __setManagedSettingsPathForTest(prevManaged);
+        server.stop();
+        host.stop(true);
+        if (prevShareUrl === undefined) delete process.env.PLANNOTATOR_GUIDE_SHARE_URL;
+        else process.env.PLANNOTATOR_GUIDE_SHARE_URL = prevShareUrl;
+        if (prevShare === undefined) delete process.env.PLANNOTATOR_SHARE;
+        else process.env.PLANNOTATOR_SHARE = prevShare;
+        if (prevStrict === undefined) delete process.env.PLANNOTATOR_GUIDE_SHARE_STRICT;
+        else process.env.PLANNOTATOR_GUIDE_SHARE_STRICT = prevStrict;
       }
     });
   });

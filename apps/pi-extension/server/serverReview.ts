@@ -35,7 +35,7 @@ import { createPiRefCards, handleRefCards, type RefRunner } from "./ref-cards.ts
 import { createRequestHostGuard } from "./request-host-guard.ts";
 import { refuseCrossOriginWrite } from "./request-origin-guard.ts";
 import { createReviewDraftSession, localGitDraftTargetKey, localReviewDraftKeys, prDraftTargetKey, type ReviewDraftKeys } from "../generated/review-draft.ts";
-import { agentSwitchConfigToSave, agentToolSaveFailed, cookieHostConfigWrite, loadConfig, saveConfig, saveFirstRunSeen, detectGitUser, getServerConfig, parseDisplayOptionsConfig, parsePackageChangesConfig, parseReviewAnalysisConfig, resolveAIEnabled, resolvePackageLookup, resolveSharingEnabled, resolveShareBaseUrl, resolvePasteApiUrl, resolveClaudeSandbox, resolveCursorSandbox, resolveFeedbackHistory, resolveGuideHistory, resolveGuideShareUrl, resolveGuideSharingEnabled, resolveGitRemoteCheck, resolveReviewProgress } from "../generated/config.ts";
+import { agentSwitchConfigToSave, agentToolSaveFailed, cookieHostConfigWrite, isGuideShareStrictSelfHost, loadConfig, loadConfigOrNull, loadManagedSettingsWithStatus, saveConfig, saveFirstRunSeen, detectGitUser, getServerConfig, parseDisplayOptionsConfig, parsePackageChangesConfig, parseReviewAnalysisConfig, resolveAIEnabled, resolvePackageLookup, resolveSharingEnabled, resolveShareBaseUrl, resolvePasteApiUrl, resolveClaudeSandbox, resolveCursorSandbox, resolveFeedbackHistory, resolveGuideHistory, resolveGuideShareTarget, resolveStrictGuideViewerAssets, resolveGitRemoteCheck, resolveReviewProgress } from "../generated/config.ts";
 import { currentPiHost } from "../pi-host.ts";
 import { appendFeedbackRecord, countChangedFiles, deriveFeedbackProject, type FeedbackDecision, type FeedbackReviewTarget } from "../generated/feedback-archive.ts";
 import { getExtraMarkdownExtensions } from "../generated/resolve-file.ts";
@@ -220,7 +220,7 @@ import {
 	transformClaudeFindings,
 } from "../generated/claude-review.ts";
 import { createGuideSession, GUIDE_EMPTY_OUTPUT_ERROR } from "../generated/guide-review.ts";
-import { GuideShareError, shareGuide, unshareBeforeDelete, unshareGuide } from "../generated/guide-share.ts";
+import { GuideShareError, shareGuide, unshareBeforeDelete, unshareGuide, verifyGuideViewerPin } from "../generated/guide-share.ts";
 import { createGuideStoreSession, normalizeGuideTitle, SAVED_GUIDE_ID_PREFIX, updateGuideShare } from "../generated/guide-store.ts";
 import { assertReviewGuide, reviewReaderUrl } from "../generated/review-guide-open.ts";
 import {
@@ -228,7 +228,6 @@ import {
 	createGuideHtml,
 	detectGuideLanguages,
 	guideExportFilename,
-	resolveGuideViewerAssets,
 	type GuideLaunchReview,
 	type GuideSnapshot,
 	type GuideSnapshotSource,
@@ -2362,8 +2361,14 @@ export async function startReviewServer(options: {
 					json(res, { error: "This guide cannot be exported: its diff was not retained." }, 404);
 					return;
 				}
-				const viewer = resolveGuideViewerAssets(GUIDE_VIEWER_MANIFEST, { baseUrl: process.env.PLANNOTATOR_GUIDE_VIEWER_URL });
-				html = createGuideHtml(snapshot, { viewer });
+				const viewerRes = resolveStrictGuideViewerAssets(GUIDE_VIEWER_MANIFEST, loadConfigOrNull(), process.env, {
+					managedStatus: loadManagedSettingsWithStatus(),
+				});
+				if (!viewerRes.ok) {
+					json(res, { error: viewerRes.message }, 500);
+					return;
+				}
+				html = createGuideHtml(snapshot, { viewer: viewerRes.viewer });
 			} catch {
 				json(res, { error: "internal error" }, 500);
 				return;
@@ -2398,11 +2403,22 @@ export async function startReviewServer(options: {
 				json(res, { error: MALFORMED_PATH_ERROR }, 400);
 				return;
 			}
-			const config = loadConfig();
+			const config = loadConfigOrNull();
+			const managedStatus = loadManagedSettingsWithStatus();
+			const target = resolveGuideShareTarget(config, process.env, { requireSelfHost: false, managedStatus });
 			const existing = (await guideStore.locateEnvelope(jobId))?.envelope.share;
+			if (!target.ok) {
+				json(res, {
+					enabled: false,
+					serviceUrl: "",
+					...(existing ? { existing: { url: existing.url, createdAt: existing.createdAt } } : {}),
+				});
+				return;
+			}
 			json(res, {
-				enabled: resolveGuideSharingEnabled(config),
-				serviceUrl: resolveGuideShareUrl(config),
+				enabled: true,
+				serviceUrl: target.serviceUrl,
+				...(target.strict ? { encryptedOnly: true } : {}),
 				...(existing ? { existing: { url: existing.url, createdAt: existing.createdAt } } : {}),
 			});
 			return;
@@ -2417,13 +2433,23 @@ export async function startReviewServer(options: {
 				json(res, { error: MALFORMED_PATH_ERROR }, 400);
 				return;
 			}
-			const config = loadConfig();
-			const serviceUrl = resolveGuideShareUrl(config);
+			const config = loadConfigOrNull();
+			const managedStatus = loadManagedSettingsWithStatus();
 			if (req.method === "POST") {
-				if (!resolveGuideSharingEnabled(config)) {
-					json(res, { error: "sharing disabled" }, 403);
+				const target = resolveGuideShareTarget(config, process.env, { requireSelfHost: false, managedStatus });
+				if (!target.ok) {
+					if (target.code === "disabled") {
+						json(res, { error: "sharing disabled" }, 403);
+						return;
+					}
+					if (target.code === "config_error" || target.code === "managed_error") {
+						json(res, { error: target.message }, 500);
+						return;
+					}
+					json(res, { error: target.message }, 400);
 					return;
 				}
+				const serviceUrl = target.serviceUrl;
 				// Every body field is optional, so no body at all means the defaults.
 				let body: { public?: unknown; ttlSeconds?: unknown };
 				try {
@@ -2437,6 +2463,10 @@ export async function startReviewServer(options: {
 				}
 				if (body.public !== undefined && typeof body.public !== "boolean") {
 					json(res, { error: "public must be a boolean" }, 400);
+					return;
+				}
+				if (target.strict && body.public === true) {
+					json(res, { error: "Public unencrypted shares are disabled in strict self-host mode." }, 400);
 					return;
 				}
 				if (body.ttlSeconds !== undefined && (typeof body.ttlSeconds !== "number" || !Number.isSafeInteger(body.ttlSeconds) || body.ttlSeconds <= 0)) {
@@ -2458,11 +2488,17 @@ export async function startReviewServer(options: {
 						json(res, { error: "This guide cannot be shared: its diff was not retained." }, 404);
 						return;
 					}
+					if (target.strict) {
+						await verifyGuideViewerPin(target.origin, GUIDE_VIEWER_MANIFEST);
+					}
 					const shared = await shareGuide(snapshot, {
 						serviceUrl,
 						mode: body.public === true ? "plain" : "encrypted",
 						...(body.ttlSeconds !== undefined ? { ttlSeconds: body.ttlSeconds } : {}),
 						viewer: GUIDE_VIEWER_MANIFEST,
+						uploadToken: target.uploadToken,
+						rejectRedirects: target.strict,
+						validateResponseOrigin: target.strict,
 					});
 					// `recorded` tells the client whether this Plannotator can
 					// remove the link later; without an envelope (guide history
@@ -2496,8 +2532,9 @@ export async function startReviewServer(options: {
 				json(res, { error: "No share link for this guide" }, 404);
 				return;
 			}
+			const rejectRedirects = managedStatus.failed || config === null || isGuideShareStrictSelfHost(config, process.env, managedStatus);
 			try {
-				await unshareGuide(record.id, record.deleteToken, { serviceUrl: record.serviceUrl });
+				await unshareGuide(record.id, record.deleteToken, { serviceUrl: record.serviceUrl, rejectRedirects });
 			} catch (e) {
 				// Already gone on the host (expired or removed elsewhere): the
 				// link is dead either way, so forget it here too.

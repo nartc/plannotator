@@ -51,6 +51,12 @@ import {
   saveConfig,
   getServerConfig,
   resolveGuideShareUrl,
+  resolveGuideShareTarget,
+  resolveStrictGuideViewerAssets,
+  loadManagedSettingsWithStatus,
+  readManagedSettingsWithStatus,
+  __setManagedSettingsPathForTest,
+  MANAGED_SETTINGS_MAX_BYTES,
   resolveForgejoToken,
   resolveSharingEnabled,
   resolveDefaultDiffType,
@@ -2334,5 +2340,122 @@ describe("resolveInboxMcpCommand (the agents' MCP command override)", () => {
     const said = writes.filter((line) => line.includes("PLANNOTATOR_INBOX_MCP_COMMAND") || line.includes("inboxMcpCommand"));
     expect(said).toHaveLength(2);
     for (const line of said) expect(line.slice(0, -1)).not.toContain("\n");
+  });
+});
+
+describe("strict self-host guide sharing & viewer resolution", () => {
+  let tempDir: string;
+  let prevManaged: string | null;
+  let prevDataDir: string | undefined;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "plannotator-strict-selfhost-"));
+    prevDataDir = process.env.PLANNOTATOR_DATA_DIR;
+    process.env.PLANNOTATOR_DATA_DIR = tempDir;
+    prevManaged = __setManagedSettingsPathForTest(join(tempDir, "missing-managed.json"));
+  });
+
+  afterEach(() => {
+    __setManagedSettingsPathForTest(prevManaged);
+    if (prevDataDir === undefined) delete process.env.PLANNOTATOR_DATA_DIR;
+    else process.env.PLANNOTATOR_DATA_DIR = prevDataDir;
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const MANIFEST = { js: "viewer.abc.js", css: "viewer.abc.css", jsIntegrity: "sha384-a", cssIntegrity: "sha384-b" };
+
+  test("fails closed on null config or broken/oversized managed settings with zero fallback to guides.show", () => {
+    const nullCfg = resolveGuideShareTarget(null, {}, { requireSelfHost: false });
+    expect(nullCfg.ok).toBe(false);
+    if (!nullCfg.ok) expect(nullCfg.code).toBe("config_error");
+
+    const badJsonPath = join(tempDir, "bad-managed.json");
+    writeFileSync(badJsonPath, "{broken");
+    __setManagedSettingsPathForTest(badJsonPath);
+    const badManaged = resolveGuideShareTarget({}, {}, { requireSelfHost: false });
+    expect(badManaged.ok).toBe(false);
+    if (!badManaged.ok) expect(badManaged.code).toBe("managed_error");
+
+    const hugePath = join(tempDir, "huge-managed.json");
+    writeFileSync(hugePath, " ".repeat(MANAGED_SETTINGS_MAX_BYTES + 10));
+    __setManagedSettingsPathForTest(hugePath);
+    const hugeStatus = loadManagedSettingsWithStatus();
+    expect(hugeStatus.failed).toBe(true);
+    const hugeViewer = resolveStrictGuideViewerAssets(MANIFEST, {}, {});
+    expect(hugeViewer.ok).toBe(false);
+  });
+
+  test("strict self-host refuses missing, malformed, or guides.show URLs and mismatched-origin tokens", () => {
+    const host = "https://guides.nartchome.workers.dev";
+    const managedPath = join(tempDir, "managed.json");
+    writeFileSync(managedPath, JSON.stringify({ guideShareStrictSelfHost: true, guideShareUrl: host }));
+    __setManagedSettingsPathForTest(managedPath);
+
+    // Missing token fails closed.
+    const noToken = resolveGuideShareTarget({}, {}, { requireSelfHost: false });
+    expect(noToken.ok).toBe(false);
+    if (!noToken.ok) expect(noToken.code).toBe("missing_token");
+
+    // Token keyed to another origin is NOT sent.
+    const wrongOriginToken = resolveGuideShareTarget({ guideShareTokens: { "https://other.example": "tok" } }, {}, { requireSelfHost: false });
+    expect(wrongOriginToken.ok).toBe(false);
+
+    // Env token bound to a different env URL is NOT sent.
+    const mismatchedEnvToken = resolveGuideShareTarget(
+      {},
+      { PLANNOTATOR_GUIDE_SHARE_URL: "https://other.example", PLANNOTATOR_GUIDE_SHARE_TOKEN: "tok" },
+      { requireSelfHost: false },
+    );
+    expect(mismatchedEnvToken.ok).toBe(false);
+
+    // Exact origin-matched config token succeeds.
+    const ok = resolveGuideShareTarget({ guideShareTokens: { [host]: "tok-123" } }, {}, { requireSelfHost: false });
+    expect(ok).toEqual({ ok: true, serviceUrl: host, origin: host, strict: true, uploadToken: "tok-123" });
+
+    // Upstream guides.show and malformed URLs are refused even with requireSelfHost.
+    __setManagedSettingsPathForTest(join(tempDir, "missing-managed.json"));
+    for (const badUrl of ["https://guides.show", "https://sub.guides.show", "http://evil.example", "not-a-url", `${host}/subpath`]) {
+      const res = resolveGuideShareTarget(
+        { guideShareUrl: badUrl, guideShareTokens: { [badUrl]: "tok" } },
+        {},
+        { requireSelfHost: true },
+      );
+      expect(res.ok).toBe(false);
+    }
+  });
+
+  test("strict viewer asset resolution derives self-host /v1/ and rejects upstream or mismatched overrides", () => {
+    const host = "https://guides.nartchome.workers.dev";
+    const cfg = { guideShareStrictSelfHost: true, guideShareUrl: host };
+    const derived = resolveStrictGuideViewerAssets(MANIFEST, cfg, {});
+    expect(derived.ok).toBe(true);
+    if (derived.ok) expect(derived.viewer.baseUrl).toBe(`${host}/v1/`);
+
+    // Explicit same-origin override is allowed.
+    const customSame = resolveStrictGuideViewerAssets(MANIFEST, cfg, {}, { cliViewerUrl: `${host}/v1/` });
+    expect(customSame.ok).toBe(true);
+
+    // Empty, malformed, guides.show, or other-origin overrides fail closed.
+    for (const bad of ["", "   ", "not-a-url", "https://guides.show/v1/", "https://other.example/v1/"]) {
+      const res = resolveStrictGuideViewerAssets(MANIFEST, cfg, {}, { cliViewerUrl: bad });
+      expect(res.ok).toBe(false);
+    }
+  });
+
+  test("outside strict mode preserves upstream guides.show defaults and excludes guideShareTokens from getServerConfig", () => {
+    writeFileSync(join(tempDir, "config.json"), JSON.stringify({ guideShareTokens: { "https://guides.nartchome.workers.dev": "secret-tok" } }));
+    const resolved = resolveGuideShareTarget(loadConfigOrNull(), {}, { requireSelfHost: false });
+    expect(resolved).toEqual({ ok: true, serviceUrl: DEFAULT_GUIDE_SHARE_URL, origin: DEFAULT_GUIDE_SHARE_URL, strict: false });
+    const serverCfg = getServerConfig(null) as Record<string, unknown>;
+    expect("guideShareTokens" in serverCfg).toBe(false);
+  });
+
+  test("readManagedSettingsWithStatus treats unreadable file on non-win32 as failed", () => {
+    const p = join(tempDir, "unreadable.json");
+    writeFileSync(p, "{}");
+    const status = readManagedSettingsWithStatus([p], "darwin", () => {
+      throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+    });
+    expect(status.failed).toBe(true);
   });
 });

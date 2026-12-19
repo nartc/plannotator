@@ -1,0 +1,34 @@
+// Template for self-hosted Guided Review sharing on Cloudflare Workers.
+// Never deploy this file directly — generate gitignored `wrangler.selfhost.jsonc`
+// via `bun run --cwd apps/guides-show selfhost:config`. Holds no secrets; set
+// `GUIDE_UPLOAD_TOKEN_SHA256` with `wrangler secret put GUIDE_UPLOAD_TOKEN_SHA256 --config wrangler.selfhost.jsonc`.
+{
+  "account_id": "__CLOUDFLARE_ACCOUNT_ID__",
+  "name": "__GUIDES_WORKER_NAME__",
+  "main": "worker/selfhost.ts",
+  "compatibility_date": "2025-06-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "routes": [],
+  "observability": {
+    "enabled": true
+  },
+  "vars": {
+    "ALLOW_PLAIN_UPLOADS": "false"
+  },
+  "r2_buckets": [
+    {
+      "binding": "VIEWER",
+      "bucket_name": "__GUIDES_VIEWER_BUCKET__"
+    },
+    {
+      "binding": "GUIDES",
+      "bucket_name": "__GUIDES_CONTENT_BUCKET__"
+    }
+  ],
+  "assets": {
+    "directory": "./site",
+    "binding": "ASSETS",
+    "run_worker_first": true
+  }
+}

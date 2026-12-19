@@ -8,6 +8,7 @@
 import { childEnv } from "./child-env";
 import { isAbsolute, join, resolve } from "path";
 import { getPlannotatorDataDir } from "./data-dir";
+import { normalizeGuideViewerBaseUrl, resolveGuideViewerAssets, type GuideViewerAssets } from "./guide-format";
 import {
   readFileSync,
   writeFileSync,
@@ -1070,6 +1071,25 @@ export interface PlannotatorConfig {
    * is off entirely while `share` is "disabled".
    */
   guideShareUrl?: string;
+  /**
+   * Bearer upload tokens for self-hosted Guided Review hosts, keyed by exact
+   * normalized origin (`"https://guides.nartchome.workers.dev"`). A token is
+   * sent only to the origin it is keyed to, and never to upstream `guides.show`
+   * or browser-facing `getServerConfig()`.
+   */
+  guideShareTokens?: Record<string, string>;
+  /**
+   * Strict self-host mode for Guided Review sharing and viewer exports:
+   * refuses fallback to `https://guides.show`, requires an authenticated
+   * non-upstream self-host origin, and enforces encrypted-only uploads.
+   * Mirrors `PLANNOTATOR_GUIDE_SHARE_STRICT=1` and managed `guideShareStrictSelfHost`.
+   */
+  guideShareStrictSelfHost?: boolean;
+  /**
+   * Optional viewer asset base URL override for standalone Guided Review HTML
+   * exports (e.g. `"https://guides.nartchome.workers.dev/v1/"`).
+   */
+  guideViewerUrl?: string;
   /**
    * Atlassian account email for Bitbucket Cloud PR review (basic auth with
    * `bitbucketToken`). Mirrors PLANNOTATOR_BITBUCKET_EMAIL, which takes
@@ -3320,6 +3340,8 @@ export interface ManagedSettings {
   shareUrl?: string;
   pasteUrl?: string;
   guideShareUrl?: string;
+  /** Only `true` can be managed: forces strict self-host guide sharing with zero fallback to guides.show. */
+  guideShareStrictSelfHost?: true;
   /** Only `false` can be managed: an organization can turn the anonymous ping and usage totals off, never on. */
   telemetry?: false;
   jina?: boolean;
@@ -3329,6 +3351,13 @@ export interface ManagedSettings {
   offline?: true;
   /** Set by `withManagedImplications` only, never read from the file: Guided Review sharing is off (no `guideShareUrl`, or `share: "disabled"`). */
   guideShare?: "disabled";
+}
+
+export interface ManagedSettingsStatus {
+  settings: ManagedSettings;
+  /** True when an existing managed-settings file could not be read, exceeded 64 KB, or failed strict parsing. */
+  failed: boolean;
+  reason?: string;
 }
 
 /**
@@ -3366,6 +3395,10 @@ export function parseManagedSettings(text: string): { settings: ManagedSettings;
         else problems.push(`"${key}" must be an http(s) URL`);
         break;
       }
+      case "guideShareStrictSelfHost":
+        if (value === true) settings.guideShareStrictSelfHost = true;
+        else problems.push('"guideShareStrictSelfHost" can only be true');
+        break;
       case "telemetry":
         if (value === false) settings.telemetry = false;
         else problems.push('"telemetry" can only be false');
@@ -3420,6 +3453,7 @@ function onlyTurningOff(settings: ManagedSettings, problems: string[]): ManagedS
   const kept: ManagedSettings = {};
   if (settings.share === "disabled") kept.share = "disabled";
   else if (settings.share !== undefined) problems.push('"share": "enabled" is not honoured on Windows');
+  if (settings.guideShareStrictSelfHost === true) kept.guideShareStrictSelfHost = true;
   if (settings.telemetry === false) kept.telemetry = false;
   if (settings.jina === false) kept.jina = false;
   else if (settings.jina !== undefined) problems.push('"jina": true is not honoured on Windows');
@@ -3452,19 +3486,33 @@ export function decodeManagedSettings(bytes: Buffer): string {
  * Windows, a file that is there but cannot be read turns off everything that
  * can be turned off, so holding it open cannot lift the lock.
  */
-export function readManagedSettings(
+export function readManagedSettingsWithStatus(
   paths: string[],
   platform: NodeJS.Platform,
   read: (path: string) => Buffer = (path) => readFileSync(path),
-): ManagedSettings {
+): ManagedSettingsStatus {
   const combined: ManagedSettings = {};
+  let failed = false;
+  let failureReason: string | undefined;
+  const markFailed = (reason: string) => {
+    failed = true;
+    failureReason ??= reason;
+  };
   for (const path of paths) {
     try {
       if (statSync(path).size > MANAGED_SETTINGS_MAX_BYTES) {
         process.stderr.write(`[plannotator] Warning: managed settings ${path} is larger than 64 KB; nothing in it is locked\n`);
+        markFailed(`managed settings ${path} exceeds 64 KB`);
         continue;
       }
       const parsed = parseManagedSettings(decodeManagedSettings(read(path)));
+      if (
+        parsed.problems.includes("not valid JSON") ||
+        parsed.problems.includes("not a JSON object") ||
+        parsed.problems.some((p) => p.includes('"guideShareStrictSelfHost"') || p.includes('"guideShareUrl"'))
+      ) {
+        markFailed(`managed settings ${path}: ${parsed.problems.join("; ")}`);
+      }
       const settings = platform === "win32" ? onlyTurningOff(parsed.settings, parsed.problems) : parsed.settings;
       if (parsed.problems.length > 0) {
         process.stderr.write(`[plannotator] Warning: managed settings ${path}: ignored ${parsed.problems.join("; ")}\n`);
@@ -3474,6 +3522,7 @@ export function readManagedSettings(
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === "ENOENT" || code === "ENOTDIR") continue;
       const reason = code ?? String(err);
+      markFailed(`could not read managed settings ${path} (${reason})`);
       if (platform === "win32") {
         Object.assign(combined, { share: "disabled", telemetry: false, jina: false, offline: true } satisfies ManagedSettings);
         process.stderr.write(`[plannotator] Warning: could not read managed settings ${path} (${reason}); sharing, telemetry and Jina Reader are turned off\n`);
@@ -3482,7 +3531,15 @@ export function readManagedSettings(
       }
     }
   }
-  return withManagedImplications(combined);
+  return failed ? { settings: combined, failed: true, reason: failureReason } : { settings: combined, failed: false };
+}
+
+export function readManagedSettings(
+  paths: string[],
+  platform: NodeJS.Platform,
+  read: (path: string) => Buffer = (path) => readFileSync(path),
+): ManagedSettings {
+  return readManagedSettingsWithStatus(paths, platform, read).settings;
 }
 
 /**
@@ -3568,7 +3625,7 @@ export function applyManagedEnv(env: NodeJS.ProcessEnv = process.env): void {
  * reads the real system path, and a test points it at its own file.
  */
 const MANAGED_SETTINGS_TEST_KEY = Symbol.for("plannotator.managedSettings.test");
-type ManagedSettingsTestState = { path?: string; platform?: NodeJS.Platform; cache?: ManagedSettings };
+type ManagedSettingsTestState = { path?: string; platform?: NodeJS.Platform; cache?: ManagedSettings; statusCache?: ManagedSettingsStatus };
 function managedSettingsState(): ManagedSettingsTestState {
   const g = globalThis as unknown as Record<symbol, ManagedSettingsTestState | undefined>;
   return (g[MANAGED_SETTINGS_TEST_KEY] ??= {});
@@ -3586,7 +3643,20 @@ export function __setManagedSettingsPathForTest(path: string | null, platform?: 
   if (platform) state.platform = platform;
   else delete state.platform;
   delete state.cache;
+  delete state.statusCache;
   return previous;
+}
+
+/**
+ * Same per-process managed settings read as `loadManagedSettings()`, plus
+ * whether an existing managed-settings file failed to read/parse so strict
+ * guide sharing can fail closed without falling back to `guides.show`.
+ */
+export function loadManagedSettingsWithStatus(): ManagedSettingsStatus {
+  const state = managedSettingsState();
+  state.statusCache ??= readManagedSettingsWithStatus(state.path ? [state.path] : managedSettingsPaths(), state.platform ?? process.platform);
+  state.cache = state.statusCache.settings;
+  return state.statusCache;
 }
 
 /**
@@ -3598,9 +3668,7 @@ export function __setManagedSettingsPathForTest(path: string | null, platform?: 
  * warns once on stderr. A broken file never stops Plannotator from starting.
  */
 export function loadManagedSettings(): ManagedSettings {
-  const state = managedSettingsState();
-  state.cache ??= readManagedSettings(state.path ? [state.path] : managedSettingsPaths(), state.platform ?? process.platform);
-  return state.cache;
+  return loadManagedSettingsWithStatus().settings;
 }
 
 /**
@@ -3720,6 +3788,286 @@ export function resolveGuideShareUrl(config: PlannotatorConfig, env: NodeJS.Proc
     );
   }
   return DEFAULT_GUIDE_SHARE_URL;
+}
+
+function isStrictGuideShareEnv(value: string | undefined): boolean {
+  if (typeof value !== "string") return false;
+  const norm = value.trim().toLowerCase();
+  return norm === "1" || norm === "true" || norm === "on";
+}
+
+/** Whether a hostname belongs to the upstream public guides.show host. */
+export function isUpstreamGuidesShowHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === "guides.show" || h.endsWith(".guides.show");
+}
+
+function isStrictSelfHostOriginUrl(url: URL): boolean {
+  if (isUpstreamGuidesShowHost(url.hostname)) return false;
+  if (url.protocol === "https:") return true;
+  if (url.protocol === "http:") {
+    const h = url.hostname.toLowerCase();
+    return h === "localhost" || h === "127.0.0.1" || h === "[::1]";
+  }
+  return false;
+}
+
+/** Parse a bare HTTP(S) origin with no path, query, fragment, or credentials. */
+function normalizeStrictOrigin(raw: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+  if (parsed.pathname !== "" && parsed.pathname !== "/") return null;
+  return parsed.origin;
+}
+
+function resolveGuideShareTokenForOrigin(origin: string, config: PlannotatorConfig, env: NodeJS.ProcessEnv): string | undefined {
+  let parsedOrigin: URL;
+  try {
+    parsedOrigin = new URL(origin);
+  } catch {
+    return undefined;
+  }
+  if (isUpstreamGuidesShowHost(parsedOrigin.hostname)) return undefined;
+
+  const envToken = env.PLANNOTATOR_GUIDE_SHARE_TOKEN?.trim();
+  if (envToken) {
+    const envUrl = env.PLANNOTATOR_GUIDE_SHARE_URL?.trim();
+    if (envUrl) {
+      const normalizedEnv = normalizeGuideShareUrl(envUrl);
+      if (normalizedEnv) {
+        try {
+          if (new URL(normalizedEnv).origin === origin) return envToken;
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  const tokens = config.guideShareTokens;
+  if (tokens && typeof tokens === "object" && !Array.isArray(tokens)) {
+    for (const [key, value] of Object.entries(tokens)) {
+      if (typeof value !== "string" || value.trim() === "") continue;
+      if (normalizeStrictOrigin(key) === origin) return value.trim();
+    }
+  }
+  return undefined;
+}
+
+export function isGuideShareStrictSelfHost(
+  config: PlannotatorConfig,
+  env: NodeJS.ProcessEnv = process.env,
+  managedStatus: ManagedSettingsStatus = loadManagedSettingsWithStatus(),
+): boolean {
+  return (
+    managedStatus.settings.guideShareStrictSelfHost === true ||
+    config.guideShareStrictSelfHost === true ||
+    isStrictGuideShareEnv(env.PLANNOTATOR_GUIDE_SHARE_STRICT)
+  );
+}
+
+export type GuideShareTargetResult =
+  | {
+      ok: true;
+      serviceUrl: string;
+      origin: string;
+      strict: boolean;
+      uploadToken?: string;
+    }
+  | {
+      ok: false;
+      code: "disabled" | "config_error" | "managed_error" | "invalid_target" | "missing_token";
+      message: string;
+    };
+
+/**
+ * Resolve the destination guide share host with fail-closed strict self-host
+ * semantics. Whenever strict mode applies — or `config.json` / managed settings
+ * fail to load — never falls back to `https://guides.show`. Outside strict mode
+ * with valid/absent config and managed settings, preserves upstream
+ * `resolveGuideShareUrl` behavior unchanged.
+ */
+export function resolveGuideShareTarget(
+  config: PlannotatorConfig | null,
+  env: NodeJS.ProcessEnv = process.env,
+  opts: {
+    requireSelfHost: boolean;
+    requireUploadToken?: boolean;
+    managedStatus?: ManagedSettingsStatus;
+  } = { requireSelfHost: false },
+): GuideShareTargetResult {
+  const managedStatus = opts.managedStatus ?? loadManagedSettingsWithStatus();
+  if (managedStatus.failed) {
+    return {
+      ok: false,
+      code: "managed_error",
+      message: `Share failed: could not load managed settings (${managedStatus.reason ?? "invalid file"}). Nothing uploaded.`,
+    };
+  }
+  if (config === null) {
+    return {
+      ok: false,
+      code: "config_error",
+      message: "Share failed: could not read config.json (malformed or unreadable). Nothing uploaded.",
+    };
+  }
+
+  const sharingEnabled =
+    managedStatus.settings.share !== undefined
+      ? managedStatus.settings.share !== "disabled"
+      : env.PLANNOTATOR_SHARE !== undefined
+        ? env.PLANNOTATOR_SHARE !== "disabled"
+        : config.share !== undefined
+          ? config.share !== "disabled"
+          : true;
+  if (!sharingEnabled) {
+    return {
+      ok: false,
+      code: "disabled",
+      message:
+        'Sharing is disabled (by an organization\'s managed settings, PLANNOTATOR_SHARE=disabled, or share: "disabled" in <active Plannotator data directory>/config.json — see `plannotator data-dir`). Use `plannotator guide export` for a local file instead.',
+    };
+  }
+
+  const strict = opts.requireSelfHost || isGuideShareStrictSelfHost(config, env, managedStatus);
+  if (!strict) {
+    const serviceUrl = resolveGuideShareUrl(config, env);
+    const origin = new URL(serviceUrl).origin;
+    const uploadToken = resolveGuideShareTokenForOrigin(origin, config, env);
+    return {
+      ok: true,
+      serviceUrl,
+      origin,
+      strict: false,
+      ...(uploadToken ? { uploadToken } : {}),
+    };
+  }
+
+  const rawUrl =
+    managedStatus.settings.guideShareUrl ??
+    (env.PLANNOTATOR_GUIDE_SHARE_URL !== undefined && env.PLANNOTATOR_GUIDE_SHARE_URL.trim() !== ""
+      ? env.PLANNOTATOR_GUIDE_SHARE_URL
+      : config.guideShareUrl);
+  const origin = typeof rawUrl === "string" ? normalizeStrictOrigin(rawUrl) : null;
+  if (!origin || !isStrictSelfHostOriginUrl(new URL(origin))) {
+    return {
+      ok: false,
+      code: "invalid_target",
+      message: "Share failed: self-host guide share URL or token is missing or invalid. Nothing uploaded.",
+    };
+  }
+
+  if (opts.requireUploadToken !== false) {
+    const uploadToken = resolveGuideShareTokenForOrigin(origin, config, env);
+    if (!uploadToken) {
+      return {
+        ok: false,
+        code: "missing_token",
+        message: "Share failed: self-host guide share URL or token is missing or invalid. Nothing uploaded.",
+      };
+    }
+    return { ok: true, serviceUrl: origin, origin, strict: true, uploadToken };
+  }
+
+  return { ok: true, serviceUrl: origin, origin, strict: true };
+}
+
+export type StrictGuideViewerAssetsResult =
+  | { ok: true; viewer: GuideViewerAssets; strict: boolean }
+  | { ok: false; message: string };
+
+/**
+ * Resolve viewer assets for standalone HTML exports (`plannotator guide export`,
+ * Bun/Pi review `/export`). In strict self-host mode (or when config/managed
+ * settings fail to load), refuses any fallback to `https://guides.show/v1/` and
+ * validates that any explicit viewer URL override matches the self-host origin.
+ */
+export function resolveStrictGuideViewerAssets(
+  manifest: Omit<GuideViewerAssets, "baseUrl">,
+  config: PlannotatorConfig | null,
+  env: NodeJS.ProcessEnv = process.env,
+  opts: {
+    cliViewerUrl?: string;
+    managedStatus?: ManagedSettingsStatus;
+  } = {},
+): StrictGuideViewerAssetsResult {
+  const managedStatus = opts.managedStatus ?? loadManagedSettingsWithStatus();
+  if (managedStatus.failed) {
+    return {
+      ok: false,
+      message: `Export failed: could not load managed settings (${managedStatus.reason ?? "invalid file"}). Refusing fallback to guides.show.`,
+    };
+  }
+  if (config === null) {
+    return {
+      ok: false,
+      message: "Export failed: could not read config.json (malformed or unreadable). Refusing fallback to guides.show.",
+    };
+  }
+
+  const strict = isGuideShareStrictSelfHost(config, env, managedStatus);
+  if (!strict) {
+    const baseUrl = opts.cliViewerUrl ?? env.PLANNOTATOR_GUIDE_VIEWER_URL ?? config.guideViewerUrl;
+    return {
+      ok: true,
+      strict: false,
+      viewer: resolveGuideViewerAssets(manifest, { baseUrl }),
+    };
+  }
+
+  const rawHost =
+    managedStatus.settings.guideShareUrl ??
+    (env.PLANNOTATOR_GUIDE_SHARE_URL !== undefined && env.PLANNOTATOR_GUIDE_SHARE_URL.trim() !== ""
+      ? env.PLANNOTATOR_GUIDE_SHARE_URL
+      : config.guideShareUrl);
+  const origin = typeof rawHost === "string" ? normalizeStrictOrigin(rawHost) : null;
+  if (!origin || !isStrictSelfHostOriginUrl(new URL(origin))) {
+    return {
+      ok: false,
+      message: "Export failed: self-host guide share URL is missing or invalid in strict mode. Refusing fallback to guides.show.",
+    };
+  }
+  const defaultBaseUrl = `${origin}/v1/`;
+
+  const override =
+    opts.cliViewerUrl !== undefined
+      ? opts.cliViewerUrl
+      : env.PLANNOTATOR_GUIDE_VIEWER_URL !== undefined
+        ? env.PLANNOTATOR_GUIDE_VIEWER_URL
+        : config.guideViewerUrl;
+  if (override !== undefined) {
+    const trimmed = typeof override === "string" ? override.trim() : "";
+    const normalized = trimmed ? normalizeGuideViewerBaseUrl(trimmed) : null;
+    if (!normalized) {
+      return {
+        ok: false,
+        message: "Export failed: viewer URL override is empty or malformed in strict mode. Refusing fallback to guides.show.",
+      };
+    }
+    if (!isStrictSelfHostOriginUrl(normalized) || normalized.origin !== origin) {
+      return {
+        ok: false,
+        message: `Export failed: viewer URL override (${normalized.toString()}) does not match strict self-host origin ${origin}. Refusing fallback to guides.show.`,
+      };
+    }
+    return {
+      ok: true,
+      strict: true,
+      viewer: resolveGuideViewerAssets(manifest, { baseUrl: normalized.toString(), defaultBaseUrl }),
+    };
+  }
+
+  return {
+    ok: true,
+    strict: true,
+    viewer: resolveGuideViewerAssets(manifest, { baseUrl: defaultBaseUrl, defaultBaseUrl }),
+  };
 }
 
 /** Validate a public reverse-proxy URL as an HTTP(S) origin without a path. */

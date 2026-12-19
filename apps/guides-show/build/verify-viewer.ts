@@ -41,11 +41,23 @@ for (const rel of [manifest.js, manifest.css, ...Object.values(manifest.langs)])
 
 console.log(`checking ${files.length} files under ${base}`);
 const FETCH_TIMEOUT_MS = 15_000;
+const IMMUTABLE_CACHE_CONTROL = /public, max-age=31536000, immutable/i;
+const assetHeaderProblems = new Map<string, string[]>();
+const checkAssetHeaders = (url: string, res: Response) => {
+  const issues: string[] = [];
+  const cacheControl = res.headers.get('cache-control');
+  const cors = res.headers.get('access-control-allow-origin');
+  if (!IMMUTABLE_CACHE_CONTROL.test(cacheControl ?? '')) issues.push(`cache-control is "${cacheControl}"`);
+  if (cors !== '*') issues.push(`access-control-allow-origin is "${cors}"`);
+  if (issues.length > 0) assetHeaderProblems.set(url, issues);
+  else assetHeaderProblems.delete(url);
+};
 // The size comes from the HEAD's Content-Length. When it is missing or does
 // not match, the body of a GET is counted before anything is reported, so a
 // proxy that drops the header on HEAD can neither hide nor fake a mismatch.
 const head = async (url: string): Promise<HeadResult> => {
   const res = await fetch(url, { method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  if (res.status === 200) checkAssetHeaders(url, res);
   const length = res.headers.get('content-length');
   return { status: res.status, size: length === null ? null : Number(length) };
 };
@@ -62,10 +74,16 @@ if (problems.length > 0) {
 }
 
 const entryUrl = `${base.endsWith('/') ? base : `${base}/`}${manifest.js}`;
-const res = await fetch(entryUrl, { method: 'HEAD', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-const headerProblems: string[] = [];
-if (!/public, max-age=31536000, immutable/i.test(res.headers.get('cache-control') ?? '')) headerProblems.push(`cache-control is "${res.headers.get('cache-control')}"`);
-if (res.headers.get('access-control-allow-origin') !== '*') headerProblems.push(`access-control-allow-origin is "${res.headers.get('access-control-allow-origin')}"`);
-if (headerProblems.length > 0) { console.error(`${entryUrl}: ${headerProblems.join('; ')}`); process.exit(1); }
+const res = await fetch(entryUrl, { method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+if (res.status !== 200) {
+  console.error(`${entryUrl}: HTTP ${res.status}`);
+  process.exit(1);
+}
+checkAssetHeaders(entryUrl, res);
+if (assetHeaderProblems.size > 0) {
+  const lines = [...assetHeaderProblems.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([url, issues]) => `  ${url}: ${issues.join('; ')}`);
+  console.error(`${assetHeaderProblems.size} viewer asset(s) failed cache/CORS header verification:\n${lines.join('\n')}`);
+  process.exit(1);
+}
 
-console.log(`all ${files.length} viewer files are published at their local sizes; ${manifest.js} has the immutable cache and CORS headers`);
+console.log(`all ${files.length} viewer files are published at their local sizes with immutable cache and CORS headers`);
