@@ -14,7 +14,7 @@ import { FIXTURE_PATCH_TS_JSON, FIXTURE_V1_LOCAL, FIXTURE_V1_PR } from "@plannot
 import { parseReviewArgs } from "@plannotator/shared/review-args";
 import { assertReviewGuide } from "@plannotator/shared/review-guide-open";
 import { parseGuideShareTtl, runGuideCli } from "./guide-cli";
-import { findGuideShareReceipt, getGuideShareReceiptsPath } from "./guide-share-receipts";
+import { findGuideShareReceipt, getGuideShareReceiptPath, getGuideShareReceiptsDir, recordGuideShareReceipt } from "./guide-share-receipts";
 
 const PATCH = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new\n";
 const envelope = (overrides: Partial<SavedGuideEnvelope> = {}): SavedGuideEnvelope => ({
@@ -861,22 +861,30 @@ describe("plannotator guide", () => {
         { url: `${SELF}/api/g/SnapShr0123456789abcde`, auth: "Bearer SnapDelTok0123456789ab", redirect: "error" },
       ]);
 
-      // M3 + M4: corrupt receipt file is NOT overwritten on upload, and upload still returns URL & deleteToken with warning.
+      // M3 + M4: corrupt or future-version receipt file is NOT overwritten on upload, and upload still returns URL & deleteToken with warning.
       writeFileSync(join(dataDir, "config.json"), JSON.stringify({ guideShareStrictSelfHost: true, guideShareUrl: SELF, guideShareTokens: { [SELF]: TOKEN } }));
-      writeFileSync(getGuideShareReceiptsPath(), "{corrupted-receipts");
+      mkdirSync(getGuideShareReceiptsDir(), { recursive: true });
+      const snapReceiptPath = getGuideShareReceiptPath("SnapShr0123456789abcde");
+      writeFileSync(snapReceiptPath, "{corrupted-receipts");
       const withCorruptReceipt = await runGuideCli(["share", "--snapshot", snapPath, "--json"], {}, workDir, { fetch: shareFetch });
       expect(withCorruptReceipt.code).toBe(0);
       expect(JSON.parse(withCorruptReceipt.stdout!).deleteToken).toBe("SnapDelTok0123456789ab");
       expect(withCorruptReceipt.stderr).toContain("could not save local share receipt");
-      expect(readFileSync(getGuideShareReceiptsPath(), "utf-8")).toBe("{corrupted-receipts");
+      expect(readFileSync(snapReceiptPath, "utf-8")).toBe("{corrupted-receipts");
 
       // Unshare also refuses to act silently when receipt file is corrupt or an unsupported future version.
       const unshareCorrupt = await runGuideCli(["unshare", "SnapShr0123456789abcde", "--token", "SnapDelTok0123456789ab"], {}, workDir, { fetch: shareFetch });
       expect(unshareCorrupt.code).toBe(1);
 
-      writeFileSync(getGuideShareReceiptsPath(), JSON.stringify({ version: 2, shares: [] }));
+      writeFileSync(snapReceiptPath, JSON.stringify({ version: 2, share: {} }));
       const unshareFuture = await runGuideCli(["unshare", "SnapShr0123456789abcde", "--token", "SnapDelTok0123456789ab"], {}, workDir, { fetch: shareFetch });
       expect(unshareFuture.code).toBe(1);
+
+      // Independent per-share files preserve concurrent writes for distinct IDs with zero loss.
+      recordGuideShareReceipt({ id: "ConcShrA0123456789abcd", url: `${SELF}/g/ConcShrA0123456789abcd`, serviceUrl: SELF, deleteToken: "tokA", strict: true, createdAt: "2026-12-19T00:00:00Z" });
+      recordGuideShareReceipt({ id: "ConcShrB0123456789abcd", url: `${SELF}/g/ConcShrB0123456789abcd`, serviceUrl: SELF, deleteToken: "tokB", strict: true, createdAt: "2026-12-19T00:00:00Z" });
+      expect(findGuideShareReceipt("ConcShrA0123456789abcd")?.deleteToken).toBe("tokA");
+      expect(findGuideShareReceipt("ConcShrB0123456789abcd")?.deleteToken).toBe("tokB");
     });
 
     test("share --inbox-message rejects duplicate snapshot keys (B2)", async () => {
@@ -1017,7 +1025,7 @@ describe("plannotator guide", () => {
       // Receipt stored at 0600 and used by unshare (even with --token starting with --!).
       const receipt = findGuideShareReceipt(outJson.id);
       expect(receipt).toMatchObject({ id: outJson.id, serviceUrl: SELF, messageId: "msg_r1" });
-      expect(statSync(getGuideShareReceiptsPath()).mode & 0o777).toBe(0o600);
+      expect(statSync(getGuideShareReceiptPath(outJson.id)).mode & 0o777).toBe(0o600);
 
       const removed = await runGuideCli(["unshare", outJson.id, "--token", outJson.deleteToken], {}, workDir, { fetch: shareFetch });
       expect(removed.code).toBe(0);

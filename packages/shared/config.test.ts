@@ -2426,6 +2426,9 @@ describe("strict self-host guide sharing & viewer resolution", () => {
       "http://evil.example",
       "not-a-url",
       `${host}/subpath`,
+      `${host}?`,
+      `${host}#`,
+      `${host}/team/..`,
     ]) {
       const res = resolveGuideShareTarget(
         { guideShareUrl: badUrl, guideShareTokens: { [badUrl]: "tok" } },

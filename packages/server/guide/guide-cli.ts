@@ -543,13 +543,16 @@ export async function runGuideShare(argv: string[], env: NodeJS.ProcessEnv = pro
   const createdAt = io.now ?? new Date().toISOString();
   let receiptWarning: string | null = null;
   if (saved) {
-    updateGuideShare(saved.repoKey, saved.id, {
+    const savedOk = updateGuideShare(saved.repoKey, saved.id, {
       id: shared.id,
       url: shared.url,
       createdAt,
       deleteToken: shared.deleteToken,
       serviceUrl,
     });
+    if (!savedOk) {
+      receiptWarning = `Warning: guide was uploaded, but could not record the share link on saved guide ${saved.id}. Keep the delete command below (host: ${serviceUrl}).`;
+    }
   } else {
     try {
       recordGuideShareReceipt({
