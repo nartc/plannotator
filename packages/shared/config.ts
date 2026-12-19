@@ -3799,9 +3799,11 @@ function isStrictSelfHostOriginUrl(url: URL): boolean {
 
 /** Parse a bare HTTP(S) origin with no path, query, fragment, credentials, or trailing DNS dot. */
 function normalizeStrictOrigin(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /[?#\\]/.test(trimmed)) return null;
   let parsed: URL;
   try {
-    parsed = new URL(raw.trim());
+    parsed = new URL(trimmed);
   } catch {
     return null;
   }
@@ -3809,6 +3811,14 @@ function normalizeStrictOrigin(raw: string): string | null {
   if (parsed.hostname.endsWith(".")) return null;
   if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
   if (parsed.pathname !== "" && parsed.pathname !== "/") return null;
+  // Reject raw path-normalization tricks like `https://host.example/team/..`
+  const withoutTrailingSlash = trimmed.replace(/\/$/, "");
+  if (withoutTrailingSlash.toLowerCase() !== parsed.origin.toLowerCase()) {
+    // Allow explicit default port normalization only when raw has no path segments (e.g. `https://host:443`).
+    const schemeSep = withoutTrailingSlash.indexOf("://");
+    const afterScheme = schemeSep >= 0 ? withoutTrailingSlash.slice(schemeSep + 3) : "";
+    if (afterScheme.includes("/")) return null;
+  }
   return parsed.origin;
 }
 

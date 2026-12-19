@@ -460,7 +460,13 @@ export async function loadInboxGuideSnapshotForShare(opts: {
         continue;
       }
       const earlierResponseSha = typeof earlierJson.guide?.sha256 === "string" ? earlierJson.guide.sha256 : "";
-      if (expectedEarlierSha && earlierResponseSha && earlierResponseSha !== expectedEarlierSha) {
+      if (!expectedEarlierSha) {
+        warnings.push(
+          `Warning: earlier review ${earlierId} (round ${roundNum}) has no guide.sha256 in the thread record; ${noteCount} relocated :::note block${noteCount === 1 ? "" : "s"} from that round could not be verified and were omitted.`,
+        );
+        continue;
+      }
+      if (earlierResponseSha && earlierResponseSha !== expectedEarlierSha) {
         warnings.push(
           `Warning: earlier review ${earlierId} (round ${roundNum}) returned a mismatched guide.sha256; ${noteCount} relocated :::note block${noteCount === 1 ? "" : "s"} from that round could not be included.`,
         );
@@ -473,8 +479,7 @@ export async function loadInboxGuideSnapshotForShare(opts: {
         );
         continue;
       }
-      const digestToMatch = expectedEarlierSha || earlierResponseSha;
-      if (digestToMatch && sha256Utf8Hex(earlierRawSnapshot) !== digestToMatch) {
+      if (sha256Utf8Hex(earlierRawSnapshot) !== expectedEarlierSha) {
         warnings.push(
           `Warning: earlier review ${earlierId} (round ${roundNum}) failed snapshot SHA-256 verification; ${noteCount} relocated :::note block${noteCount === 1 ? "" : "s"} from that round could not be included.`,
         );
