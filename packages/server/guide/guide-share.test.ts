@@ -153,13 +153,17 @@ describe("self-host upload auth, redirect & origin guards, and viewer pin prefli
     expect(svc.calls[0].headers.authorization).toBe("Bearer my-upload-token");
     expect(res.url.startsWith(`${SERVICE}/g/AbCdEfGhIjKlMnOpQrStUv#key=`)).toBe(true);
 
-    // Mismatched response origin, mismatched ID, fragment/query, empty deleteToken, or non-object JSON are rejected.
+    // Mismatched origin, mismatched ID, trailing #, credentials, query, newline token, HTTP 200, empty token, or non-object JSON are rejected.
     for (const badResp of [
       () => created({ url: "https://evil.example/g/AbCdEfGhIjKlMnOpQrStUv" }),
       () => created({ id: "OtherId0123456789abcde", url: `${SERVICE}/g/AbCdEfGhIjKlMnOpQrStUv` }),
+      () => created({ url: `${SERVICE}/g/AbCdEfGhIjKlMnOpQrStUv#` }),
       () => created({ url: `${SERVICE}/g/AbCdEfGhIjKlMnOpQrStUv#injected` }),
+      () => created({ url: `https://user:pass@guides.example.test/g/AbCdEfGhIjKlMnOpQrStUv` }),
       () => created({ url: `${SERVICE}/g/AbCdEfGhIjKlMnOpQrStUv?x=1` }),
+      () => created({ deleteToken: "tok\r\nX-Injected: 1" }),
       () => created({ deleteToken: "" }),
+      () => new Response(JSON.stringify({ id: "AbCdEfGhIjKlMnOpQrStUv", url: `${SERVICE}/g/AbCdEfGhIjKlMnOpQrStUv`, deleteToken: "tok-1" }), { status: 200, headers: { "Content-Type": "application/json" } }),
       () => new Response("null", { status: 201, headers: { "Content-Type": "application/json" } }),
     ]) {
       const err = await shareGuide(FIXTURE_V1_PR, {
@@ -171,6 +175,18 @@ describe("self-host upload auth, redirect & origin guards, and viewer pin prefli
       }).catch((e) => e);
       expect(err).toBeInstanceOf(GuideShareError);
     }
+
+    // Direct shareGuide call with uploadToken refuses non-loopback plaintext HTTP before touching fetch.
+    let calledPlainHttp = false;
+    const plainHttpErr = await shareGuide(FIXTURE_V1_PR, {
+      serviceUrl: "http://custom.example",
+      mode: "encrypted",
+      viewer: GUIDE_VIEWER_MANIFEST,
+      uploadToken: "secret-tok",
+      fetch: (async () => { calledPlainHttp = true; return created(); }) as unknown as typeof fetch,
+    }).catch((e) => e);
+    expect(plainHttpErr).toBeInstanceOf(GuideShareError);
+    expect(calledPlainHttp).toBe(false);
 
     // unshareBeforeDelete defaults to rejecting redirects so delete tokens never leak across redirects.
     let seenRedirect: RequestRedirect | undefined;

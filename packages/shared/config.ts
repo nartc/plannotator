@@ -3412,6 +3412,8 @@ export interface ManagedSettingsStatus {
   /** True when an existing managed-settings file could not be read, exceeded 64 KB, or failed strict parsing. */
   failed: boolean;
   reason?: string;
+  /** Original raw `guideShareUrl` before legacy normalization, so strict mode validates it without breaking legacy subpaths. */
+  rawGuideShareUrl?: string;
 }
 
 /**
@@ -3537,6 +3539,7 @@ export function readManagedSettingsWithStatus(
   const combined: ManagedSettings = {};
   let failed = false;
   let failureReason: string | undefined;
+  let rawGuideShareUrl: string | undefined;
   const markFailed = (reason: string) => {
     failed = true;
     failureReason ??= reason;
@@ -3556,27 +3559,26 @@ export function readManagedSettingsWithStatus(
       }
       const decoded = decodeManagedSettings(bytes);
       const parsed = parseManagedSettings(decoded);
-      let rawGuideShareUrlInvalid = false;
       try {
         const rawObj = JSON.parse(decoded) as Record<string, unknown> | null;
-        if (rawObj && typeof rawObj === "object" && !Array.isArray(rawObj) && rawObj.guideShareUrl !== undefined) {
-          if (typeof rawObj.guideShareUrl !== "string" || !normalizeStrictOrigin(rawObj.guideShareUrl)) {
-            rawGuideShareUrlInvalid = true;
-          }
+        if (
+          platform !== "win32" &&
+          rawObj &&
+          typeof rawObj === "object" &&
+          !Array.isArray(rawObj) &&
+          typeof rawObj.guideShareUrl === "string"
+        ) {
+          rawGuideShareUrl = rawObj.guideShareUrl;
         }
       } catch {
         // already recorded in parsed.problems
       }
       if (
-        rawGuideShareUrlInvalid ||
         parsed.problems.includes("not valid JSON") ||
         parsed.problems.includes("not a JSON object") ||
         parsed.problems.some((p) => p.includes('"guideShareStrictSelfHost"') || p.includes('"guideShareUrl"'))
       ) {
-        const reason = rawGuideShareUrlInvalid
-          ? '"guideShareUrl" must be a bare http(s) origin without credentials, path, query, or fragment'
-          : parsed.problems.join("; ");
-        markFailed(`managed settings ${path}: ${reason}`);
+        markFailed(`managed settings ${path}: ${parsed.problems.join("; ")}`);
       }
       const settings = platform === "win32" ? onlyTurningOff(parsed.settings, parsed.problems) : parsed.settings;
       if (parsed.problems.length > 0) {
@@ -3596,7 +3598,9 @@ export function readManagedSettingsWithStatus(
       }
     }
   }
-  return failed ? { settings: combined, failed: true, reason: failureReason } : { settings: combined, failed: false };
+  return failed
+    ? { settings: combined, failed: true, reason: failureReason, ...(rawGuideShareUrl !== undefined ? { rawGuideShareUrl } : {}) }
+    : { settings: combined, failed: false, ...(rawGuideShareUrl !== undefined ? { rawGuideShareUrl } : {}) };
 }
 
 export function readManagedSettings(
@@ -3931,7 +3935,7 @@ export function resolveGuideShareTarget(
 
   const strict = opts.requireSelfHost || isGuideShareStrictSelfHost(config, env, managedStatus);
   if (!strict) {
-    const serviceUrl = resolveGuideShareUrl(config, env);
+    const serviceUrl = managedStatus.settings.guideShareUrl ?? resolveGuideShareUrl(config, env);
     const parsedService = new URL(serviceUrl);
     const origin = parsedService.origin;
     const uploadToken = isStrictSelfHostOriginUrl(parsedService)
@@ -3947,6 +3951,7 @@ export function resolveGuideShareTarget(
   }
 
   const rawUrl =
+    managedStatus.rawGuideShareUrl ??
     managedStatus.settings.guideShareUrl ??
     (env.PLANNOTATOR_GUIDE_SHARE_URL !== undefined && env.PLANNOTATOR_GUIDE_SHARE_URL.trim() !== ""
       ? env.PLANNOTATOR_GUIDE_SHARE_URL
@@ -4026,6 +4031,7 @@ export function resolveStrictGuideViewerAssets(
   }
 
   const rawHost =
+    managedStatus.rawGuideShareUrl ??
     managedStatus.settings.guideShareUrl ??
     (env.PLANNOTATOR_GUIDE_SHARE_URL !== undefined && env.PLANNOTATOR_GUIDE_SHARE_URL.trim() !== ""
       ? env.PLANNOTATOR_GUIDE_SHARE_URL

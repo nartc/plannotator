@@ -870,9 +870,13 @@ describe("plannotator guide", () => {
       expect(withCorruptReceipt.stderr).toContain("could not save local share receipt");
       expect(readFileSync(getGuideShareReceiptsPath(), "utf-8")).toBe("{corrupted-receipts");
 
-      // Unshare also refuses to act silently when receipt file is corrupt.
+      // Unshare also refuses to act silently when receipt file is corrupt or an unsupported future version.
       const unshareCorrupt = await runGuideCli(["unshare", "SnapShr0123456789abcde", "--token", "SnapDelTok0123456789ab"], {}, workDir, { fetch: shareFetch });
       expect(unshareCorrupt.code).toBe(1);
+
+      writeFileSync(getGuideShareReceiptsPath(), JSON.stringify({ version: 2, shares: [] }));
+      const unshareFuture = await runGuideCli(["unshare", "SnapShr0123456789abcde", "--token", "SnapDelTok0123456789ab"], {}, workDir, { fetch: shareFetch });
+      expect(unshareFuture.code).toBe(1);
     });
 
     test("share --inbox-message rejects duplicate snapshot keys (B2)", async () => {
@@ -904,6 +908,31 @@ describe("plannotator guide", () => {
         fetch: (async () => { uploaded = true; return new Response(null, { status: 200 }); }) as unknown as typeof fetch,
       });
       expect(res.code).toBe(1);
+      expect(uploaded).toBe(false);
+
+      // Contradictory thread.thread_id in Inbox thread response also fails closed with zero upload.
+      const wrongThreadIdFetch = async (path: string): Promise<Response> => {
+        if (path === "/api/inbox/messages/msg_tid/guide") {
+          return new Response(
+            `{"message_id":"msg_tid","thread_id":"th_expected","guide":{"sha256":${JSON.stringify(goodSha)}},"snapshot":${rawGood}}`,
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (path === "/api/inbox/threads/th_expected") {
+          return Response.json({
+            thread: {
+              thread_id: "th_other",
+              messages: [{ id: "msg_tid", created_at: "2026-12-19T00:00:00Z", author: { kind: "agent" }, guide: { review: true, sha256: goodSha } }],
+            },
+          });
+        }
+        return new Response(null, { status: 404 });
+      };
+      const badTid = await runGuideCli(["share", "--inbox-message", "msg_tid"], {}, workDir, {
+        inboxFetch: wrongThreadIdFetch,
+        fetch: (async () => { uploaded = true; return new Response(null, { status: 200 }); }) as unknown as typeof fetch,
+      });
+      expect(badTid.code).toBe(1);
       expect(uploaded).toBe(false);
     });
 

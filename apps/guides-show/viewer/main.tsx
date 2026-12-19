@@ -161,12 +161,14 @@ function App({
   hostedMod,
   contextNotesMod,
   notesLoadFailed,
+  hostedLoadFailed,
 }: {
   snapshot: GuideSnapshot;
   workerFactory: (() => Worker) | null;
   hostedMod: HostedModule | null;
   contextNotesMod: ViewerContextNotesModule | null;
   notesLoadFailed: boolean;
+  hostedLoadFailed: boolean;
 }) {
   // Only a hosted page offers the download: a downloaded file IS the export.
   // The attribution link is on every guides.show-rendered page (portable and
@@ -183,13 +185,15 @@ function App({
     getDiffRendererProps: (ctx: GuideDiffRendererContext) => ReadOnlyDiffRendererExtraProps = getReadOnlyDiffRendererProps,
   ) => (
     <>
-      {notesLoadFailed && (
+      {(notesLoadFailed || hostedLoadFailed) && (
         <div
           role="status"
-          data-testid="guide-notes-load-error"
+          data-testid={notesLoadFailed ? 'guide-notes-load-error' : 'guide-hosted-load-error'}
           className="border-b border-border bg-muted/60 px-4 py-2 text-center text-xs text-muted-foreground"
         >
-          Inline review notes could not be loaded. Reload the page to try again.
+          {notesLoadFailed
+            ? 'Inline review notes could not be loaded. Reload the page to try again.'
+            : 'Hosted download controls could not be loaded. Reload the page to try again.'}
         </div>
       )}
       <GuideViewer
@@ -310,9 +314,15 @@ async function boot() {
   skeleton(palette);
   const wantsNotes = snapshotHasInlineNotes(parsed.value);
   let notesLoadFailed = false;
+  let hostedLoadFailed = false;
   const [workerFactory, resolvedHostedMod, contextNotesMod] = await Promise.all([
     preparePortableWorkerFactory(),
-    hostedMod ? Promise.resolve(hostedMod) : hostedModPromise.catch(() => null),
+    hostedMod
+      ? Promise.resolve(hostedMod)
+      : hostedModPromise.catch(() => {
+          if (hosted) hostedLoadFailed = true;
+          return null;
+        }),
     wantsNotes
       ? import('./ViewerContextNotes').catch(() => {
           notesLoadFailed = true;
@@ -325,6 +335,7 @@ async function boot() {
   document.documentElement.dataset.pgrHighlighter = workerFactory ? 'worker' : 'main-thread';
   if (hosted) document.documentElement.dataset.pgrHosted = encrypted ? 'encrypted' : 'plain';
   if (notesLoadFailed) document.documentElement.dataset.pgrNotesError = '1';
+  if (hostedLoadFailed) document.documentElement.dataset.pgrHostedError = '1';
   root.render(
     shell(
       <App
@@ -333,6 +344,7 @@ async function boot() {
         hostedMod={hosted ? resolvedHostedMod : null}
         contextNotesMod={contextNotesMod}
         notesLoadFailed={notesLoadFailed}
+        hostedLoadFailed={hostedLoadFailed}
       />,
       palette,
     ),

@@ -45,12 +45,18 @@ const MIN_IMMUTABLE_MAX_AGE = 31_536_000;
 function hasImmutableCacheControl(header: string | null): boolean {
   if (!header) return false;
   const directives = new Map<string, string | true>();
+  let maxAgeSeen = 0;
   for (const part of header.split(',')) {
     const trimmed = part.trim();
     if (!trimmed) continue;
     const eq = trimmed.indexOf('=');
-    if (eq < 0) directives.set(trimmed.toLowerCase(), true);
-    else directives.set(trimmed.slice(0, eq).trim().toLowerCase(), trimmed.slice(eq + 1).trim());
+    const key = (eq < 0 ? trimmed : trimmed.slice(0, eq)).trim().toLowerCase();
+    const val = eq < 0 ? true : trimmed.slice(eq + 1).trim();
+    if (key === 'max-age') {
+      maxAgeSeen++;
+      if (maxAgeSeen > 1) return false;
+    }
+    directives.set(key, val);
   }
   if (directives.has('no-store') || directives.has('no-cache') || directives.has('private')) return false;
   if (!directives.has('public') || !directives.has('immutable')) return false;

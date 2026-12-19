@@ -591,10 +591,20 @@ for (const serverCase of serverCases) {
         const infoStillThere = await (await fetch(`${server.url}/api/guide/saved:1000-strict/share-info`)).json() as { existing?: { url: string } };
         expect(infoStillThere.existing?.url).toBeDefined();
 
-        // Blank config.json also fails closed on DELETE with 500.
+        // Blank config.json also fails closed on explicit DELETE /share AND on DELETE /api/guides/:id (keeping the guide and its share credentials).
         writeFileSync(join(dataDir, "config.json"), "   \n");
         const delBlankConfig = await fetch(`${server.url}/api/guide/saved:1000-strict/share`, { method: "DELETE" });
         expect(delBlankConfig.status).toBe(500);
+        const delGuideBlankConfig = await fetch(`${server.url}/api/guides/1000-strict`, { method: "DELETE" });
+        expect(delGuideBlankConfig.status).toBe(500);
+
+        // Restoring valid config confirms the saved guide and its share link were preserved.
+        writeFileSync(
+          join(dataDir, "config.json"),
+          JSON.stringify({ guideShareStrictSelfHost: true, guideShareUrl: selfOrigin, guideShareTokens: { [selfOrigin]: token } }),
+        );
+        const listAfterRefused = await (await fetch(`${server.url}/api/guides`)).json() as Array<{ id: string }>;
+        expect(listAfterRefused.some((g) => g.id === "1000-strict")).toBe(true);
       } finally {
         if (prevManaged !== null) __setManagedSettingsPathForTest(prevManaged);
         server.stop();

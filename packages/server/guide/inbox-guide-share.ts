@@ -186,8 +186,9 @@ interface InboxGuideRoutePayload {
 
 interface InboxThreadRoutePayload {
   id?: unknown;
+  thread_id?: unknown;
   messages?: unknown;
-  thread?: { id?: unknown; messages?: unknown } | null;
+  thread?: { id?: unknown; thread_id?: unknown; messages?: unknown } | null;
   error?: unknown;
   code?: unknown;
 }
@@ -345,11 +346,15 @@ export async function loadInboxGuideSnapshotForShare(opts: {
     };
   }
   const returnedThreadId =
-    typeof threadPayload.thread?.id === "string"
-      ? threadPayload.thread.id
-      : typeof (threadPayload as { id?: unknown }).id === "string"
-        ? (threadPayload as { id: string }).id
-        : null;
+    typeof threadPayload.thread?.thread_id === "string"
+      ? threadPayload.thread.thread_id
+      : typeof threadPayload.thread?.id === "string"
+        ? threadPayload.thread.id
+        : typeof threadPayload.thread_id === "string"
+          ? threadPayload.thread_id
+          : typeof threadPayload.id === "string"
+            ? threadPayload.id
+            : null;
   if (returnedThreadId !== null && returnedThreadId !== threadId) {
     return {
       ok: false,
@@ -448,9 +453,16 @@ export async function loadInboxGuideSnapshotForShare(opts: {
       } catch {
         earlierJson = null;
       }
-      if (!earlierJson || (earlierJson.message_id !== undefined && earlierJson.message_id !== earlierId)) {
+      if (!earlierJson || earlierJson.message_id !== earlierId) {
         warnings.push(
-          `Warning: earlier review ${earlierId} (round ${roundNum}) returned a mismatched message_id; ${noteCount} relocated :::note block${noteCount === 1 ? "" : "s"} from that round could not be included.`,
+          `Warning: earlier review ${earlierId} (round ${roundNum}) returned a missing or mismatched message_id; ${noteCount} relocated :::note block${noteCount === 1 ? "" : "s"} from that round could not be included.`,
+        );
+        continue;
+      }
+      const earlierResponseSha = typeof earlierJson.guide?.sha256 === "string" ? earlierJson.guide.sha256 : "";
+      if (expectedEarlierSha && earlierResponseSha && earlierResponseSha !== expectedEarlierSha) {
+        warnings.push(
+          `Warning: earlier review ${earlierId} (round ${roundNum}) returned a mismatched guide.sha256; ${noteCount} relocated :::note block${noteCount === 1 ? "" : "s"} from that round could not be included.`,
         );
         continue;
       }
@@ -461,7 +473,8 @@ export async function loadInboxGuideSnapshotForShare(opts: {
         );
         continue;
       }
-      if (expectedEarlierSha && sha256Utf8Hex(earlierRawSnapshot) !== expectedEarlierSha) {
+      const digestToMatch = expectedEarlierSha || earlierResponseSha;
+      if (digestToMatch && sha256Utf8Hex(earlierRawSnapshot) !== digestToMatch) {
         warnings.push(
           `Warning: earlier review ${earlierId} (round ${roundNum}) failed snapshot SHA-256 verification; ${noteCount} relocated :::note block${noteCount === 1 ? "" : "s"} from that round could not be included.`,
         );
