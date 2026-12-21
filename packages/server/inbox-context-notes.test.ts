@@ -13,6 +13,7 @@ import { join } from "node:path";
 import * as z from "zod";
 import { FIXTURE_PATCH_TS_JSON, FIXTURE_V1_LOCAL } from "@plannotator/core/guide-format-fixtures";
 import { buildGuideSnapshot } from "@plannotator/core/guide-format";
+import { earlierThreadNoteReviews, projectInboxThreadNotes } from "@plannotator/core/inbox-context-notes";
 import { INBOX_GUIDE_FIELD_DESCRIPTION, INBOX_GUIDE_FIELD_DESCRIPTION_WITH_NOTES, INBOX_NOTE_BLOCK_LINE, INBOX_REVIEW_NOTES_RULE } from "@plannotator/core/inbox-review";
 import { GUIDE_BRIEF_EXAMPLE, GUIDE_BRIEF_EXAMPLE_WITH_NOTE, checkInboxGuide, snapshotWithoutNotes } from "./inbox-guides";
 import { createInboxMcpServer, SEND_BODY_DESCRIPTION, type InboxMcpContext } from "./inbox-mcp";
@@ -166,5 +167,43 @@ describe("the words that tell an agent about notes ride the Code review switch",
     const example = async (codeReview: boolean) => ((await tools(codeReview).get_guide_brief!.handler!({}, {})) as { structuredContent?: { example?: unknown } }).structuredContent?.example;
     expect(JSON.stringify(await example(false))).toBe(JSON.stringify(GUIDE_BRIEF_EXAMPLE));
     expect(await example(true)).toEqual(GUIDE_BRIEF_EXAMPLE_WITH_NOTE);
+  });
+});
+
+describe("shared thread notes projector: unknown/missing authors", () => {
+  const files = [{ path: "a.ts", patch: "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1,2 +1,2 @@\n one\n+two\n" }];
+
+  test("ignores missing/unknown authors and omits asked quote when reply_to author is not a person", () => {
+    const messages = [
+      { id: "r1", author: { kind: "agent" }, guide: { review: true as const } },
+      { id: "u1", author: null, body: ":::note a.ts#L2\nUnknown author note.\n:::" },
+      { id: "u2", author: { kind: "system" }, body: "System line" },
+      { id: "a1", author: { kind: "agent" }, reply_to: "u2", body: ":::note a.ts#L2\nValid agent note.\n:::" },
+      { id: "r2", author: { kind: "agent" }, guide: { review: true as const } },
+    ];
+
+    expect(earlierThreadNoteReviews(messages, "r2")).toEqual([{ reviewId: "r1", noteCount: 1 }]);
+    expect(
+      projectInboxThreadNotes({
+        messages,
+        reviewId: "r1",
+        files,
+        agent: () => "Claude",
+        round: () => 1,
+        earlier: () => undefined,
+      }),
+    ).toEqual([
+      {
+        id: "t-a1-0",
+        writer: "thread",
+        file: "a.ts",
+        side: "new",
+        lineStart: 2,
+        lineEnd: 2,
+        text: "Valid agent note.",
+        agent: "Claude",
+        message: "a1",
+      },
+    ]);
   });
 });
