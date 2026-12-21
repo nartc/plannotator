@@ -39,11 +39,11 @@ import {
 import type { GuideOverviewDiagram } from '@plannotator/core/guide';
 import { GuideSectionSkeleton, GuideViewer, type GuideDiffRendererContext } from '@plannotator/guide-viewer';
 import { getReadOnlyDiffRendererProps, ReadOnlyDiffRenderer, type ReadOnlyDiffRendererExtraProps } from './ReadOnlyDiffRenderer';
-import { DiffStyleToggle } from './DiffStyleToggle';
 import { PortableWorkerPool, preparePortableWorkerFactory } from './portablePool';
 
 type HostedModule = typeof import('./hosted');
 type ViewerContextNotesModule = typeof import('./ViewerContextNotes');
+type DiffStyleToggleModule = typeof import('./DiffStyleToggle');
 
 function readHostedMeta(doc: Document): { hostedUrl: string | null; payloadUrl: string | null } {
   const meta = (name: string): string | null => {
@@ -63,7 +63,7 @@ function snapshotHasInlineNotes(snapshot: GuideSnapshot): boolean {
 // 1. Settings: localStorage if usable (private mode / disabled storage throw
 //    on access), else memory for the life of the page. Keys are namespaced so
 //    a hosted guides.show page never collides with anything else on the origin.
-const memory = new Map<string, string>();
+const memory = new Map<string, string | null>();
 const PREFIX = 'pgr:';
 const local = (() => {
   try {
@@ -77,14 +77,15 @@ const local = (() => {
 })();
 setStorageBackend({
   getItem: (key) => {
+    if (memory.has(key)) return memory.get(key) ?? null;
     if (local) {
       try {
-        return local.getItem(PREFIX + key) ?? memory.get(key) ?? null;
+        return local.getItem(PREFIX + key);
       } catch {
         /* fall back to memory */
       }
     }
-    return memory.get(key) ?? null;
+    return null;
   },
   setItem: (key, value) => {
     memory.set(key, value);
@@ -97,7 +98,7 @@ setStorageBackend({
     }
   },
   removeItem: (key) => {
-    memory.delete(key);
+    memory.set(key, null);
     if (local) {
       try {
         local.removeItem(PREFIX + key);
@@ -188,6 +189,7 @@ function App({
   workerFactory,
   hostedMod,
   contextNotesMod,
+  diffStyleToggleMod,
   notesLoadFailed,
   hostedLoadFailed,
 }: {
@@ -195,6 +197,7 @@ function App({
   workerFactory: (() => Worker) | null;
   hostedMod: HostedModule | null;
   contextNotesMod: ViewerContextNotesModule | null;
+  diffStyleToggleMod: DiffStyleToggleModule | null;
   notesLoadFailed: boolean;
   hostedLoadFailed: boolean;
 }) {
@@ -202,11 +205,12 @@ function App({
   // The attribution link is on every guides.show-rendered page (portable and
   // hosted); the in-app review UI composes its own header and never sees this.
   const HostedDownloadButton = hostedMod?.HostedDownloadButton;
+  const DiffStyleToggle = diffStyleToggleMod?.DiffStyleToggle;
   const headerActions = (
     <>
       <BrandLink />
       {HostedDownloadButton && <HostedDownloadButton snapshot={snapshot} scriptUrl={import.meta.url} />}
-      <DiffStyleToggle />
+      {DiffStyleToggle && <DiffStyleToggle />}
       <ModeToggle />
     </>
   );
@@ -344,7 +348,7 @@ async function boot() {
   const wantsNotes = snapshotHasInlineNotes(parsed.value);
   let notesLoadFailed = false;
   let hostedLoadFailed = false;
-  const [workerFactory, resolvedHostedMod, contextNotesMod] = await Promise.all([
+  const [workerFactory, resolvedHostedMod, contextNotesMod, diffStyleToggleMod] = await Promise.all([
     preparePortableWorkerFactory(),
     hostedMod
       ? Promise.resolve(hostedMod)
@@ -358,6 +362,7 @@ async function boot() {
           return null;
         })
       : Promise.resolve(null),
+    import('./DiffStyleToggle').catch(() => null),
   ]);
   // 4. Render. Observable for smoke tests and support: which highlighting path
   //    this page took, and whether it is a hosted page.
@@ -372,6 +377,7 @@ async function boot() {
         workerFactory={workerFactory}
         hostedMod={hosted ? resolvedHostedMod : null}
         contextNotesMod={contextNotesMod}
+        diffStyleToggleMod={diffStyleToggleMod}
         notesLoadFailed={notesLoadFailed}
         hostedLoadFailed={hostedLoadFailed}
       />,

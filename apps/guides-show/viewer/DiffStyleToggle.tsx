@@ -32,24 +32,25 @@ export function nextDiffStyleForKey(current: ViewerDiffStyle, key: string): View
   return current === 'split' ? 'unified' : 'split';
 }
 
-/**
- * Compact Split | Unified diff layout toggle for the portable/self-hosted
- * Guides viewer header. Hidden below Tailwind's `lg` (1024px), matching
- * `ReadOnlyDiffRenderer`'s narrow-viewport unified lock so mobile readers
- * never see a no-op control.
- */
-export function DiffStyleToggle() {
-  const diffStyle = useConfigValue('diffStyle');
-  const refs = useRef<Record<ViewerDiffStyle, HTMLButtonElement | null>>({
-    split: null,
-    unified: null,
-  });
+export interface DiffStyleToggleRefs {
+  current: Record<ViewerDiffStyle, { focus(): void } | null>;
+}
 
-  const onKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+/**
+ * Render the Split | Unified radiogroup element tree. Kept directly callable
+ * so unit tests can exercise the real `onClick`, `onKeyDown`, and focus `ref`
+ * wiring without global DOM registration.
+ */
+export function renderDiffStyleToggle(
+  diffStyle: ViewerDiffStyle,
+  refs: DiffStyleToggleRefs,
+  onSelect: (next: ViewerDiffStyle) => void = setViewerDiffStyle,
+): React.ReactElement {
+  const onKeyDown = (event: Pick<React.KeyboardEvent<HTMLButtonElement>, 'key' | 'preventDefault'>) => {
     const next = nextDiffStyleForKey(diffStyle, event.key);
     if (!next) return;
     event.preventDefault();
-    setViewerDiffStyle(next);
+    onSelect(next);
     refs.current[next]?.focus();
   };
 
@@ -74,7 +75,7 @@ export function DiffStyleToggle() {
             aria-checked={active}
             tabIndex={active ? 0 : -1}
             data-testid={`guide-diff-style-${id}`}
-            onClick={() => setViewerDiffStyle(id)}
+            onClick={() => onSelect(id)}
             onKeyDown={onKeyDown}
             className={`${BUTTON_BASE} ${active ? BUTTON_ACTIVE : BUTTON_INACTIVE}`}
           >
@@ -84,4 +85,19 @@ export function DiffStyleToggle() {
       })}
     </div>
   );
+}
+
+/**
+ * Compact Split | Unified diff layout toggle for the portable/self-hosted
+ * Guides viewer header. Hidden below Tailwind's `lg` (1024px), matching
+ * `ReadOnlyDiffRenderer`'s narrow-viewport unified lock so mobile readers
+ * never see a no-op control.
+ */
+export function DiffStyleToggle() {
+  const diffStyle = useConfigValue('diffStyle');
+  const refs = useRef<Record<ViewerDiffStyle, HTMLButtonElement | null>>({
+    split: null,
+    unified: null,
+  });
+  return renderDiffStyleToggle(diffStyle, refs, setViewerDiffStyle);
 }
