@@ -39,6 +39,7 @@ import {
 import type { GuideOverviewDiagram } from '@plannotator/core/guide';
 import { GuideSectionSkeleton, GuideViewer, type GuideDiffRendererContext } from '@plannotator/guide-viewer';
 import { getReadOnlyDiffRendererProps, ReadOnlyDiffRenderer, type ReadOnlyDiffRendererExtraProps } from './ReadOnlyDiffRenderer';
+import { DiffStyleToggle } from './DiffStyleToggle';
 import { PortableWorkerPool, preparePortableWorkerFactory } from './portablePool';
 
 type HostedModule = typeof import('./hosted');
@@ -75,9 +76,36 @@ const local = (() => {
   }
 })();
 setStorageBackend({
-  getItem: (key) => (local ? local.getItem(PREFIX + key) : memory.get(key) ?? null),
-  setItem: (key, value) => { if (local) local.setItem(PREFIX + key, value); else memory.set(key, value); },
-  removeItem: (key) => { if (local) local.removeItem(PREFIX + key); else memory.delete(key); },
+  getItem: (key) => {
+    if (local) {
+      try {
+        return local.getItem(PREFIX + key) ?? memory.get(key) ?? null;
+      } catch {
+        /* fall back to memory */
+      }
+    }
+    return memory.get(key) ?? null;
+  },
+  setItem: (key, value) => {
+    memory.set(key, value);
+    if (local) {
+      try {
+        local.setItem(PREFIX + key, value);
+      } catch {
+        /* quota or security error */
+      }
+    }
+  },
+  removeItem: (key) => {
+    memory.delete(key);
+    if (local) {
+      try {
+        local.removeItem(PREFIX + key);
+      } catch {
+        /* security error */
+      }
+    }
+  },
 });
 
 // The overview diagram's engine loads only for a guide that has one (its own
@@ -178,6 +206,7 @@ function App({
     <>
       <BrandLink />
       {HostedDownloadButton && <HostedDownloadButton snapshot={snapshot} scriptUrl={import.meta.url} />}
+      <DiffStyleToggle />
       <ModeToggle />
     </>
   );
