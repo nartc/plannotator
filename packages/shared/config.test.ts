@@ -2587,4 +2587,45 @@ describe("strict self-host guide sharing & viewer resolution", () => {
     expect(managedStatus.reason).toContain("broken symlink");
     expect(resolveGuideShareTarget({}, {}, { requireSelfHost: false, managedStatus }).ok).toBe(false);
   });
+
+  test("managed offline implies guideShare disabled unless guideShareUrl is named (and explicit share: disabled turns both off)", () => {
+    const offlineOnly = join(tempDir, "managed-offline.json");
+    writeFileSync(offlineOnly, JSON.stringify({ offline: true }));
+    const offlineStatus = readManagedSettingsWithStatus([offlineOnly], "darwin");
+    expect(offlineStatus.failed).toBe(false);
+    expect(offlineStatus.settings.guideShare).toBe("disabled");
+    const blocked = resolveGuideShareTarget({}, {}, { requireSelfHost: false, managedStatus: offlineStatus });
+    expect(blocked.ok).toBe(false);
+    if (!blocked.ok) expect(blocked.code).toBe("disabled");
+
+    const offlineWithHost = join(tempDir, "managed-offline-host.json");
+    writeFileSync(offlineWithHost, JSON.stringify({ offline: true, guideShareUrl: "https://guides.internal.example" }));
+    const hostStatus = readManagedSettingsWithStatus([offlineWithHost], "darwin");
+    expect(hostStatus.failed).toBe(false);
+    expect(hostStatus.settings.share).toBe("disabled");
+    expect(hostStatus.settings.guideShare).toBeUndefined();
+    const allowed = resolveGuideShareTarget({}, {}, { requireSelfHost: false, managedStatus: hostStatus });
+    expect(allowed).toEqual({
+      ok: true,
+      serviceUrl: "https://guides.internal.example",
+      origin: "https://guides.internal.example",
+      strict: false,
+    });
+
+    const explicitDisabled = join(tempDir, "managed-offline-disabled.json");
+    writeFileSync(explicitDisabled, JSON.stringify({ offline: true, share: "disabled", guideShareUrl: "https://guides.internal.example" }));
+    const disabledStatus = readManagedSettingsWithStatus([explicitDisabled], "darwin");
+    expect(disabledStatus.settings.guideShare).toBe("disabled");
+    const bothOff = resolveGuideShareTarget({}, {}, { requireSelfHost: false, managedStatus: disabledStatus });
+    expect(bothOff.ok).toBe(false);
+    if (!bothOff.ok) expect(bothOff.code).toBe("disabled");
+
+    // Explicit share: "disabled" without offline/server must not be bypassed by guideShareUrl.
+    const banWithUrl = join(tempDir, "managed-ban-with-url.json");
+    writeFileSync(banWithUrl, JSON.stringify({ share: "disabled", guideShareUrl: "https://guides.internal.example" }));
+    const banStatus = readManagedSettingsWithStatus([banWithUrl], "darwin");
+    const banned = resolveGuideShareTarget({}, {}, { requireSelfHost: false, managedStatus: banStatus });
+    expect(banned.ok).toBe(false);
+    if (!banned.ok) expect(banned.code).toBe("disabled");
+  });
 });

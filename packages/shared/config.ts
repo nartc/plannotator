@@ -3631,9 +3631,10 @@ export function readManagedSettingsWithStatus(
       }
     }
   }
+  const effective = withManagedImplications(combined);
   return failed
-    ? { settings: combined, failed: true, reason: failureReason, ...(rawGuideShareUrl !== undefined ? { rawGuideShareUrl } : {}) }
-    : { settings: combined, failed: false, ...(rawGuideShareUrl !== undefined ? { rawGuideShareUrl } : {}) };
+    ? { settings: effective, failed: true, reason: failureReason, ...(rawGuideShareUrl !== undefined ? { rawGuideShareUrl } : {}) }
+    : { settings: effective, failed: false, ...(rawGuideShareUrl !== undefined ? { rawGuideShareUrl } : {}) };
 }
 
 export function readManagedSettings(
@@ -4044,13 +4045,17 @@ export function resolveGuideShareTarget(
   const operation = opts.operation ?? "share";
   if (operation === "share") {
     const sharingEnabled =
-      managedStatus.settings.share !== undefined
-        ? managedStatus.settings.share !== "disabled"
-        : env.PLANNOTATOR_SHARE !== undefined
-          ? env.PLANNOTATOR_SHARE !== "disabled"
-          : config.share !== undefined
-            ? config.share !== "disabled"
-            : true;
+      managedStatus.settings.guideShare === "disabled"
+        ? false
+        : managedStatus.settings.guideShareUrl && managedOffline(managedStatus.settings)
+          ? true
+          : managedStatus.settings.share !== undefined
+            ? managedStatus.settings.share !== "disabled"
+            : env.PLANNOTATOR_SHARE !== undefined
+              ? env.PLANNOTATOR_SHARE !== "disabled"
+              : config.share !== undefined
+                ? config.share !== "disabled"
+                : true;
     if (!sharingEnabled) {
       return {
         ok: false,
