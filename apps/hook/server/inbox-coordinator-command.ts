@@ -15,15 +15,16 @@
  */
 
 import { INBOX_STEP_STATUSES } from "@plannotator/core/inbox-types";
-import { resolve } from "node:path";
-import { loadConfig, resolveExperimental } from "@plannotator/shared/config";
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { loadConfig, parseExperimentalEnv, resolveExperimental } from "@plannotator/shared/config";
 import { COORDINATOR_REVIEW_OPS } from "@plannotator/shared/inbox/coordinator-review";
 import { ASK_KEY_ERROR, ASK_STATES, ASK_USAGE, isAskKey, isAskState } from "@plannotator/shared/inbox/coordinator-asks";
 import { COORDINATOR_LIST_STATES } from "@plannotator/shared/inbox/coordinator-view";
 import { itemNumber } from "@plannotator/shared/inbox/coordinator-items";
 import { coordinatorDuration } from "@plannotator/shared/inbox/coordinator-watch-words";
 import { getPlannotatorDataDir } from "@plannotator/shared/data-dir";
-import { inboxEnsureFailedWords, inboxStatus, type InboxRegistryEntry } from "@plannotator/shared/inbox/registry";
+import { inboxEnsureFailedWords, inboxOutOfReach, inboxRegistryPath, inboxStatus, InboxUnreachableError, type InboxRegistryEntry } from "@plannotator/shared/inbox/registry";
 import { hasHelpFlag } from "./cli";
 import { inboxCallerOf, inboxShellAgentOf } from "./inbox-call-command";
 import { INBOX_COORDINATOR_HELP } from "./inbox-coordinator-help";
@@ -556,10 +557,61 @@ export interface CoordinatorCommandDeps {
   runningInbox?: () => Promise<InboxRegistryEntry | null>;
 }
 
-const coordinatorOnHere = () => resolveExperimental(loadConfig({ quiet: true }), "coordinator");
+type LocalCoordinatorProbe =
+  | { state: "on" }
+  | { state: "off" }
+  | { state: "unreadable"; path: string; code: string };
+
+type RunningInboxProbe =
+  | { state: "running"; entry: InboxRegistryEntry }
+  | { state: "none" }
+  | { state: "unreadable"; path: string; code: string }
+  | { state: "unreachable"; message: string }
+  | { state: "busy"; entry: InboxRegistryEntry };
+
+const errnoCode = (error: unknown): string | undefined => (error as NodeJS.ErrnoException | undefined)?.code;
+const isPermissionError = (code: string | undefined): code is "EPERM" | "EACCES" => code === "EPERM" || code === "EACCES";
+
+function probeCoordinatorLocal(): LocalCoordinatorProbe {
+  const fromEnv = parseExperimentalEnv("coordinator");
+  if (fromEnv !== undefined) return fromEnv ? { state: "on" } : { state: "off" };
+  const configPath = join(getPlannotatorDataDir(), "config.json");
+  try {
+    readFileSync(configPath, "utf8");
+  } catch (error) {
+    const code = errnoCode(error);
+    if (isPermissionError(code)) return { state: "unreadable", path: configPath, code };
+  }
+  return resolveExperimental(loadConfig({ quiet: true }), "coordinator") ? { state: "on" } : { state: "off" };
+}
+
+async function probeRunningInboxHere(): Promise<RunningInboxProbe> {
+  const dataDir = getPlannotatorDataDir();
+  const registryPath = inboxRegistryPath(dataDir);
+  try {
+    readFileSync(registryPath, "utf8");
+  } catch (error) {
+    const code = errnoCode(error);
+    if (isPermissionError(code)) return { state: "unreadable", path: registryPath, code };
+    if (code === "ENOENT" || code === "ENOTDIR") return { state: "none" };
+  }
+  const status = await inboxStatus(dataDir);
+  if (status.state === "running") return { state: "running", entry: status.entry };
+  if (status.state === "busy") return { state: "busy", entry: status.entry };
+  if (status.state === "stopped" && status.reason === "no_answer") {
+    const detail = await inboxOutOfReach(status.entry);
+    if (detail !== null) return { state: "unreachable", message: new InboxUnreachableError(detail).message };
+    // `inboxOutOfReach` returns null when its health probe succeeds on a transiently recovering Inbox; recheck before saying none.
+    const recheck = await inboxStatus(dataDir);
+    if (recheck.state === "running") return { state: "running", entry: recheck.entry };
+    if (recheck.state === "busy") return { state: "busy", entry: recheck.entry };
+  }
+  return { state: "none" };
+}
+
 const runningInboxHere = async (): Promise<InboxRegistryEntry | null> => {
-  const status = await inboxStatus(getPlannotatorDataDir());
-  return status.state === "running" ? status.entry : null;
+  const probe = await probeRunningInboxHere();
+  return probe.state === "running" ? probe.entry : null;
 };
 /** The route's plain 404 means off (or an Inbox from before it); while on it answers a GET 405. */
 const isOffAnswer = (status: number, code: unknown) => status === 404 && (code === undefined || code === "not_found");
@@ -646,15 +698,66 @@ export async function runInboxCoordinatorCommand(argv: readonly string[], deps: 
   // starts an Inbox. Off here can still be on in an Inbox started with it on through its own environment (env wins):
   // the one running, if any, is asked; none running is off.
   let running: InboxRegistryEntry | null = null;
-  if (!(deps.coordinatorOn ?? coordinatorOnHere)()) {
-    running = await (deps.runningInbox ?? runningInboxHere)().catch(() => null);
-    const on = running
-      ? await routeAt(running)(ROUTE, { method: "GET" }).then(
-          async (response) => !isOffAnswer(response.status, ((await response.json().catch(() => null)) as { code?: unknown } | null)?.code),
-          () => false,
-        )
-      : false;
-    if (!on) return refused("coordinator_off", COORDINATOR_OFF_WORDS);
+  const localProbe: LocalCoordinatorProbe = deps.coordinatorOn
+    ? (deps.coordinatorOn() ? { state: "on" } : { state: "off" })
+    : probeCoordinatorLocal();
+  if (localProbe.state !== "on") {
+    let inboxProbe: RunningInboxProbe;
+    if (deps.runningInbox) {
+      try {
+        const entry = await deps.runningInbox();
+        inboxProbe = entry ? { state: "running", entry } : { state: "none" };
+      } catch (error) {
+        inboxProbe = {
+          state: "unreachable",
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+    } else {
+      inboxProbe = await probeRunningInboxHere();
+    }
+    if (inboxProbe.state === "running") {
+      running = inboxProbe.entry;
+      let response: Response;
+      let raw: string;
+      try {
+        response = await routeAt(running)(ROUTE, { method: "GET" });
+        raw = await response.text();
+      } catch (error) {
+        return refused("inbox_no_answer", `Plannotator Inbox did not answer: ${error instanceof Error ? error.message : String(error)}`, waiting ? 4 : 1);
+      }
+      let code: unknown;
+      try {
+        code = (JSON.parse(raw) as { code?: unknown } | null)?.code;
+      } catch {
+        code = undefined;
+      }
+      if (isOffAnswer(response.status, code)) return refused("coordinator_off", COORDINATOR_OFF_WORDS);
+    } else if (inboxProbe.state === "unreadable") {
+      if (localProbe.state === "unreadable") {
+        return refused(
+          "inbox_unreachable",
+          `Could not access Plannotator config (${localProbe.path}: ${localProbe.code}) or Inbox registry (${inboxProbe.path}: ${inboxProbe.code}); cannot check whether coordinator is on or reach the running Inbox.`,
+        );
+      }
+      return refused(
+        "inbox_unreachable",
+        `Could not read Plannotator Inbox registry (${inboxProbe.path}: ${inboxProbe.code}); cannot check whether a running Inbox has coordinator on.`,
+      );
+    } else if (inboxProbe.state === "unreachable") {
+      const suffix = localProbe.state === "unreadable" ? ` (and could not read Plannotator config ${localProbe.path}: ${localProbe.code})` : "";
+      return refused("inbox_unreachable", `${inboxProbe.message}${suffix}`);
+    } else if (inboxProbe.state === "busy") {
+      const suffix = localProbe.state === "unreadable" ? ` (and Plannotator config ${localProbe.path}: ${localProbe.code} could not be read)` : "";
+      return refused("inbox_no_answer", `Plannotator Inbox (pid ${inboxProbe.entry.pid}) did not answer in time.${suffix}`, waiting ? 4 : 1);
+    } else if (localProbe.state === "unreadable") {
+      return refused(
+        "config_unreadable",
+        `Could not read Plannotator config (${localProbe.path}: ${localProbe.code}); cannot check whether the experimental switch coordinator is on.`,
+      );
+    } else {
+      return refused("coordinator_off", COORDINATOR_OFF_WORDS);
+    }
   }
   if (!parsed) {
     // The coordinator's own guide is not for an agent that coordinates nothing, by the Inbox's record: it gets the other

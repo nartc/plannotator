@@ -5,12 +5,15 @@
  * more than one value, the help shown while the switch is off, or a paired cloud agent let through.
  */
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { InboxRegistryEntry } from "@plannotator/shared/inbox/registry";
+import { InboxUnreachableError, type InboxRegistryEntry } from "@plannotator/shared/inbox/registry";
 import { parseCoordinatorCommand, runInboxCoordinatorCommand, TAKES } from "./inbox-coordinator-command";
 import { INBOX_COORDINATOR_HELP } from "./inbox-coordinator-help";
+import { realProcessTimeout } from "../../../tests/helpers/real-process-timeout";
+realProcessTimeout();
 
 describe("parse", () => {
   test("an ask takes a stable key, a source on creation and the three request states", () => {
@@ -391,6 +394,261 @@ describe("run", () => {
     const none = inbox(true);
     expect(await runInboxCoordinatorCommand(["list", "--session", "claude-code:ses_coord"], { ...none.deps, runningInbox: async () => null })).toBe(1);
     expect([none.err[0]?.startsWith("coordinator_off: "), none.asked, none.starts]).toEqual([true, [], []]);
+    // GET probe transport error: inbox_no_answer (never coordinator_off), exit 4 for wait and 1 otherwise, nothing started.
+    const transport = inbox(true);
+    expect(await runInboxCoordinatorCommand(["list", "--session", "claude-code:ses_coord"], {
+      ...transport.deps,
+      fetchRoute: async () => { throw new Error("ECONNRESET"); },
+    })).toBe(1);
+    expect(transport.err[0]).toStartWith("inbox_no_answer: ");
+    expect(transport.err[0]).toContain("ECONNRESET");
+    expect(transport.starts).toEqual([]);
+    const waitTransport = inbox(true);
+    expect(await runInboxCoordinatorCommand(["wait", "--any", "--session", "claude-code:ses_coord"], {
+      ...waitTransport.deps,
+      fetchRoute: async () => { throw new Error("ECONNRESET"); },
+    })).toBe(4);
+    expect(waitTransport.err[0]).toStartWith("inbox_no_answer: ");
+    // GET probe body stream failure after 404 headers: inbox_no_answer (never misclassified as coordinator_off).
+    const bodyError = inbox(true);
+    expect(await runInboxCoordinatorCommand(["list", "--session", "claude-code:ses_coord"], {
+      ...bodyError.deps,
+      fetchRoute: async () => new Response(new ReadableStream({
+        start(controller) {
+          controller.error(new Error("socket closed mid-body"));
+        },
+      }), { status: 404 }),
+    })).toBe(1);
+    expect(bodyError.err[0]).toStartWith("inbox_no_answer: ");
+    expect(bodyError.err[0]).toContain("socket closed mid-body");
+    expect(bodyError.starts).toEqual([]);
+    // Genuine empty plain 404 body is still coordinator_off.
+    const plain404 = inbox(true);
+    expect(await runInboxCoordinatorCommand(["list", "--session", "claude-code:ses_coord"], {
+      ...plain404.deps,
+      fetchRoute: async () => new Response("", { status: 404 }),
+    })).toBe(1);
+    expect(plain404.err[0]).toStartWith("coordinator_off: ");
+    // runningInbox throwing InboxUnreachableError: inbox_unreachable (never coordinator_off), nothing started.
+    const thrown = inbox(true);
+    expect(await runInboxCoordinatorCommand(["list", "--session", "claude-code:ses_coord"], {
+      ...thrown.deps,
+      runningInbox: async () => { throw new InboxUnreachableError("EPERM"); },
+    })).toBe(1);
+    expect(thrown.err[0]).toBe("inbox_unreachable: Could not reach the running Inbox: EPERM\n");
+    expect(thrown.starts).toEqual([]);
+  });
+
+  test("sandbox and permission failures are never misreported as coordinator_off, while genuine off and env override stay intact", async () => {
+    const canEnforceChmod = process.platform !== "win32" && process.getuid?.() !== 0;
+    const saved = {
+      dir: process.env.PLANNOTATOR_DATA_DIR,
+      experimental: process.env.PLANNOTATOR_EXPERIMENTAL,
+      sandbox: process.env.PLANNOTATOR_TEST_SANDBOX,
+      loopbackBlocked: process.env.PLANNOTATOR_TEST_LOOPBACK_BLOCKED,
+    };
+    const restoreEnv = () => {
+      for (const [key, value] of [
+        ["PLANNOTATOR_DATA_DIR", saved.dir],
+        ["PLANNOTATOR_EXPERIMENTAL", saved.experimental],
+        ["PLANNOTATOR_TEST_SANDBOX", saved.sandbox],
+        ["PLANNOTATOR_TEST_LOOPBACK_BLOCKED", saved.loopbackBlocked],
+      ] as const) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    };
+    const runDefault = async (argv: string[], extra: Partial<Parameters<typeof runInboxCoordinatorCommand>[1]> = {}) => {
+      const starts: string[] = [];
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runInboxCoordinatorCommand(argv, {
+        env: ENV,
+        ensureRunning: async () => {
+          starts.push("started");
+          throw new Error("no Inbox in this test");
+        },
+        out: (text) => void out.push(text),
+        err: (text) => void err.push(text),
+        ...extra,
+      });
+      return { code, out, err, starts };
+    };
+
+    const tempDirs: string[] = [];
+    const chmodRestore: { path: string; mode: number }[] = [];
+    const children: { kill: (signal?: number | NodeJS.Signals) => void; exited: Promise<number> }[] = [];
+    const servers: ReturnType<typeof createServer>[] = [];
+    const sockets = new Set<{ destroy: () => void }>();
+    const makeDir = () => {
+      const dir = mkdtempSync(join(tmpdir(), "plannotator-coordinator-sandbox-"));
+      tempDirs.push(dir);
+      return dir;
+    };
+
+    try {
+      delete process.env.PLANNOTATOR_EXPERIMENTAL;
+      delete process.env.PLANNOTATOR_TEST_LOOPBACK_BLOCKED;
+
+      if (canEnforceChmod) {
+        // 1. Unreadable config.json alone (no running Inbox): config_unreadable, never coordinator_off.
+        const cfgDir = makeDir();
+        const cfgFile = join(cfgDir, "config.json");
+        writeFileSync(cfgFile, JSON.stringify({ experimental: { coordinator: true } }));
+        chmodSync(cfgFile, 0o000);
+        chmodRestore.push({ path: cfgFile, mode: 0o600 });
+        process.env.PLANNOTATOR_DATA_DIR = cfgDir;
+
+        const cfgRes = await runDefault(["list", "--session", "claude-code:ses_coord"]);
+        expect(cfgRes.code).toBe(1);
+        expect(cfgRes.err[0]).toStartWith("config_unreadable: ");
+        expect(cfgRes.err[0]).toContain(cfgFile);
+        expect(cfgRes.err[0]).toContain("EACCES");
+        expect(cfgRes.starts).toEqual([]);
+
+        const cfgHelp = await runDefault(["--help"]);
+        expect(cfgHelp.code).toBe(1);
+        expect(cfgHelp.err[0]).toStartWith("config_unreadable: ");
+        expect(cfgHelp.out).toEqual([]);
+
+        // Reachable running Inbox with coordinator on still works even when config.json is unreadable.
+        const standIn = { pid: 1, port: 1, serverSession: "srv_stand_in" } as unknown as InboxRegistryEntry;
+        const cfgWithInbox = await runDefault(["list", "--session", "claude-code:ses_coord"], {
+          runningInbox: async () => standIn,
+          fetchRoute: async (_path, init) => (init?.method === "GET"
+            ? Response.json({ error: "Use POST." }, { status: 405 })
+            : Response.json({ text: "msg_1 · ok", json: { ok: true } })),
+        });
+        expect(cfgWithInbox.code).toBe(0);
+        expect(cfgWithInbox.out).toEqual(["msg_1 · ok\n"]);
+
+        // PLANNOTATOR_EXPERIMENTAL=coordinator wins even when config.json is unreadable.
+        process.env.PLANNOTATOR_EXPERIMENTAL = "coordinator";
+        const envWins = await runDefault(["list", "--session", "claude-code:ses_coord"]);
+        expect(envWins.code).toBe(1);
+        expect(envWins.err[0]).toStartWith("inbox_not_running: ");
+        expect(envWins.starts).toEqual(["started"]);
+        // PLANNOTATOR_EXPERIMENTAL=-coordinator disables locally even when config.json is unreadable.
+        process.env.PLANNOTATOR_EXPERIMENTAL = "-coordinator";
+        const envOff = await runDefault(["list", "--session", "claude-code:ses_coord"]);
+        expect(envOff.code).toBe(1);
+        expect(envOff.err[0]).toStartWith("coordinator_off: ");
+        expect(envOff.starts).toEqual([]);
+        delete process.env.PLANNOTATOR_EXPERIMENTAL;
+
+        // 2. Config off (absent) + unreadable inbox.json: inbox_unreachable, never coordinator_off.
+        const regDir = makeDir();
+        const regFolder = join(regDir, "inbox");
+        mkdirSync(regFolder, { recursive: true });
+        const regFile = join(regFolder, "inbox.json");
+        writeFileSync(regFile, "{}");
+        chmodSync(regFile, 0o000);
+        chmodRestore.push({ path: regFile, mode: 0o600 });
+        process.env.PLANNOTATOR_DATA_DIR = regDir;
+
+        const regRes = await runDefault(["coordinators"]);
+        expect(regRes.code).toBe(1);
+        expect(regRes.err[0]).toStartWith("inbox_unreachable: ");
+        expect(regRes.err[0]).toContain(regFile);
+        expect(regRes.err[0]).toContain("EACCES");
+        expect(regRes.starts).toEqual([]);
+
+        // 3. Both config.json and inbox.json blocked (parent dir chmod 000): inbox_unreachable naming both.
+        const bothDir = makeDir();
+        chmodSync(bothDir, 0o000);
+        chmodRestore.push({ path: bothDir, mode: 0o700 });
+        process.env.PLANNOTATOR_DATA_DIR = bothDir;
+
+        const bothRes = await runDefault(["coordinators"]);
+        expect(bothRes.code).toBe(1);
+        expect(bothRes.err[0]).toStartWith("inbox_unreachable: ");
+        expect(bothRes.err[0]).toContain(join(bothDir, "config.json"));
+        expect(bothRes.err[0]).toContain(join(bothDir, "inbox", "inbox.json"));
+        expect(bothRes.err[0]).toContain("EACCES");
+        expect(bothRes.starts).toEqual([]);
+      }
+
+      // 4. Loopback-blocked running Inbox (real inboxStatus + inboxOutOfReach under PLANNOTATOR_TEST_LOOPBACK_BLOCKED=1).
+      const loopDir = makeDir();
+      mkdirSync(join(loopDir, "inbox"), { recursive: true });
+      const closedServer = createServer();
+      await new Promise<void>((done) => closedServer.listen(0, "127.0.0.1", done));
+      const closedPort = (closedServer.address() as { port: number }).port;
+      await new Promise<void>((done) => closedServer.close(() => done()));
+
+      // Stand-in child whose command line matches `isInboxServerCommand` (`bun .../fake-inbox.ts inbox`).
+      const fakeScript = join(loopDir, "fake-inbox.ts");
+      writeFileSync(fakeScript, "setTimeout(() => {}, 30_000);\n");
+      const child = Bun.spawn([process.execPath, fakeScript, "inbox"], { stdout: "ignore", stderr: "ignore" });
+      children.push(child);
+      const fakeEntry: InboxRegistryEntry = {
+        v: 1,
+        pid: child.pid,
+        port: closedPort,
+        url: `http://127.0.0.1:${closedPort}`,
+        version: "0.0.0-test",
+        token: "a".repeat(64),
+        serverSession: "srv_loopback_test",
+        startedAt: new Date(Date.now() + 1_000).toISOString(),
+      };
+      writeFileSync(join(loopDir, "inbox", "inbox.json"), JSON.stringify(fakeEntry));
+      process.env.PLANNOTATOR_DATA_DIR = loopDir;
+      process.env.PLANNOTATOR_TEST_SANDBOX = "1";
+      process.env.PLANNOTATOR_TEST_LOOPBACK_BLOCKED = "1";
+
+      const blockedRes = await runDefault(["coordinators"]);
+      expect(blockedRes.code).toBe(1);
+      expect(blockedRes.err[0]).toStartWith("inbox_unreachable: Could not reach the running Inbox: ");
+      expect(blockedRes.starts).toEqual([]);
+
+      // With loopback reachable and nothing on that port, it is not out of reach: genuine coordinator_off.
+      delete process.env.PLANNOTATOR_TEST_LOOPBACK_BLOCKED;
+      const reachableRes = await runDefault(["coordinators"]);
+      expect(reachableRes.code).toBe(1);
+      expect(reachableRes.err[0]).toStartWith("coordinator_off: ");
+      expect(reachableRes.starts).toEqual([]);
+
+      // 5. Busy running Inbox (live pid + port accepts connection but never replies): inbox_no_answer.
+      const busyServer = createServer((socket) => {
+        sockets.add(socket);
+        socket.on("close", () => sockets.delete(socket));
+      });
+      servers.push(busyServer);
+      await new Promise<void>((done) => busyServer.listen(0, "127.0.0.1", done));
+      const busyPort = (busyServer.address() as { port: number }).port;
+      writeFileSync(join(loopDir, "inbox", "inbox.json"), JSON.stringify({
+        ...fakeEntry,
+        port: busyPort,
+        url: `http://127.0.0.1:${busyPort}`,
+      }));
+
+      const busyRes = await runDefault(["coordinators"]);
+      expect(busyRes.code).toBe(1);
+      expect(busyRes.err[0]).toStartWith("inbox_no_answer: ");
+      expect(busyRes.err[0]).toContain(String(child.pid));
+      expect(busyRes.starts).toEqual([]);
+      const busyWait = await runDefault(["wait", "--any", "--session", "claude-code:ses_coord"]);
+      expect(busyWait.code).toBe(4);
+      expect(busyWait.err[0]).toStartWith("inbox_no_answer: ");
+      expect(busyWait.starts).toEqual([]);
+    } finally {
+      try {
+        for (const socket of sockets) socket.destroy();
+        sockets.clear();
+        await Promise.all(servers.map((s) => new Promise<void>((done) => s.close(() => done()))));
+        await Promise.all(children.map(async (c) => {
+          // inbox-guard: own child (non-Inbox stand-in spawned by this test)
+          c.kill("SIGKILL");
+          await c.exited;
+        }));
+        for (const { path, mode } of chmodRestore.reverse()) {
+          try { chmodSync(path, mode); } catch {}
+        }
+        for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+      } finally {
+        restoreEnv();
+      }
+    }
   });
 
   test("a paired cloud agent, and a shell that names no session, are refused before anything is sent", async () => {
